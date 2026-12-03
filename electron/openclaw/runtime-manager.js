@@ -4,7 +4,7 @@ const fs = require('fs')
 const net = require('net')
 const path = require('path')
 const { employeeModels, profileChanges, creationId, managedInstructions, modelChoice, permissionChoice } = require('./employee-profile')
-const { directorRenderJobs } = require('./director-render-receipts')
+const { directorRenderOutputs } = require('./director-render-receipts')
 const { CredentialStore } = require('./credential-store')
 const {
   OPENCLAW_RUNTIME_VERSION,
@@ -29,6 +29,9 @@ const XIAOYU_REASONING_MODEL = 'xiaoyu-managed/text.reasoning'
 // starts in the lower-cost normal mode; reasoning is an explicit user choice.
 const XIAOYU_MANAGED_MODEL = XIAOYU_FAST_MODEL
 const RETIRED_MEMORY_JOB_DECLARATION = 'memory-core:memory-dreaming-promotion'
+const WORKSPACE_TEMPLATE_DIR = path.join(__dirname, 'workspace-template')
+const LEGACY_WORKSPACE_GUIDE_END = '使用清晰中文说明真实发生的事情、阻塞原因和下一步。不得泄露令牌、密码、内部协议或其他敏感运行信息。'
+const LEGACY_WORKSPACE_GUIDE_SHA256 = 'f24dc8426c979c12e35b872240d80fd72173ba44fdf7ecf5963a5c1076cd9528'
 const DEFAULT_SCOPES = [
   'operator.read',
   'operator.write',
@@ -55,6 +58,27 @@ function desktopSessionOwner(key, agentId) {
 function validSkillKey(value) {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,95}$/i.test(value)
     && !Object.hasOwn(Object.prototype, value) && value !== 'prototype'
+}
+
+function validateTurnChoices(choices) {
+  if (choices === undefined) return {}
+  if (!choices || typeof choices !== 'object' || Array.isArray(choices)) throw new Error('对话资源选择无效')
+  for (const [group, values] of Object.entries(choices)) {
+    if (!['skills', 'capabilities', 'experts'].includes(group) || !values || typeof values !== 'object' || Array.isArray(values)) {
+      throw new Error('对话资源选择无效')
+    }
+    const entries = Object.entries(values)
+    if (entries.length > 200 || entries.some(([key, enabled]) => !validSkillKey(key) || typeof enabled !== 'boolean')) {
+      throw new Error('对话资源选择无效')
+    }
+  }
+  return choices
+}
+
+class SessionResourcesBusyError extends Error {}
+
+function assertWritableSession(session) {
+  if (session.archived || session.sendDisabledReason || session.sharingRole === 'viewer') throw new Error('此对话不可修改')
 }
 
 function addConversationContextDetail(context, page, key, value) {
@@ -224,6 +248,31 @@ function copyTemplateDirectory(source, target) {
   }
 }
 
+function refreshLegacyWorkspaceGuide(workspace, guide) {
+  if (!fs.lstatSync(workspace, { throwIfNoEntry: false })?.isDirectory()) return
+  const file = path.join(workspace, 'AGENTS.md')
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+  if (!stat?.isFile()) return
+  const content = fs.readFileSync(file, 'utf8')
+  const lastLine = content.indexOf(LEGACY_WORKSPACE_GUIDE_END)
+  if (lastLine < 0) return
+  const end = lastLine + LEGACY_WORKSPACE_GUIDE_END.length
+  const prefix = content.slice(0, end)
+  const suffix = content.slice(end)
+  if (suffix && !/^\r?\n/.test(suffix)) return
+  // Only replace the exact previously shipped guide. Profile instructions and
+  // other additions after it are retained byte for byte; edited guides are left alone.
+  if (crypto.createHash('sha256').update(prefix.replace(/\r\n/g, '\n')).digest('hex') !== LEGACY_WORKSPACE_GUIDE_SHA256) return
+  const updated = prefix.includes('\r\n') ? guide.replace(/\r?\n/g, '\r\n') : guide
+  const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`
+  try {
+    fs.writeFileSync(temporary, updated + suffix, { encoding: 'utf8', mode: stat.mode & 0o777, flag: 'wx' })
+    fs.renameSync(temporary, file)
+  } finally {
+    fs.rmSync(temporary, { force: true })
+  }
+}
+
 class OpenClawRuntimeManager {
   constructor(options) {
     this.options = options
@@ -241,6 +290,7 @@ class OpenClawRuntimeManager {
     this.activeRuns = new Set()
     this.activeSessions = new Map()
     this.finishedRunSessions = new Map()
+    this.uncertainAdmissions = new Map()
     this.activeRunStatuses = new Map()
     this.activeSessionStartedAt = new Map()
     this.sessionReconcileTimers = new Map()
@@ -306,7 +356,19 @@ class OpenClawRuntimeManager {
     fs.mkdirSync(this.stateDir, { recursive: true })
     fs.mkdirSync(this.workspaceDir, { recursive: true })
     fs.mkdirSync(path.join(this.workspaceDir, 'skills'), { recursive: true })
-    copyTemplateDirectory(path.join(__dirname, 'workspace-template'), this.workspaceDir)
+    copyTemplateDirectory(WORKSPACE_TEMPLATE_DIR, this.workspaceDir)
+    const guide = fs.readFileSync(path.join(WORKSPACE_TEMPLATE_DIR, 'AGENTS.md'), 'utf8').replace(/\r\n/g, '\n').trimEnd()
+    const employeeWorkspaces = path.join(path.dirname(this.workspaceDir), 'agents')
+    const workspaces = [this.workspaceDir]
+    if (fs.lstatSync(employeeWorkspaces, { throwIfNoEntry: false })?.isDirectory()) {
+      for (const entry of fs.readdirSync(employeeWorkspaces, { withFileTypes: true })) {
+        if (entry.isDirectory()) workspaces.push(path.join(employeeWorkspaces, entry.name))
+      }
+    }
+    for (const workspace of workspaces) {
+      try { refreshLegacyWorkspaceGuide(workspace, guide) }
+      catch (error) { this.log(`reply guidance update deferred: ${error.message}`) }
+    }
     if (!fs.existsSync(this.configPath)) {
       atomicWriteJson(this.configPath, { gateway: { mode: 'local' } })
     }
@@ -718,7 +780,7 @@ class OpenClawRuntimeManager {
     const status = payload?.runStatus
     let sessionKey = payload?.sessionKey || payload?.request?.sessionKey || payload?.context?.sessionKey
     if (runId && !sessionKey) {
-      sessionKey = this.finishedRunSessions.get(runId)
+      sessionKey = this.finishedRunSessions.get(runId) || this.uncertainAdmissions.get(runId)?.sessionKey
       if (!sessionKey) {
         for (const [key, tracked] of this.activeSessions) {
           if (tracked === runId || tracked === 'pending:' + runId) { sessionKey = key; break }
@@ -731,6 +793,9 @@ class OpenClawRuntimeManager {
       if (runId) payload.runId = runId
     }
     if (runId && status) {
+      const awaiting = this.uncertainAdmissions.get(runId)
+      if (awaiting && sessionKey && awaiting.sessionKey !== sessionKey) return
+      if (awaiting && sessionKey) this.uncertainAdmissions.delete(runId)
       const tracked = this.activeSessions.get(sessionKey)
       const matches = tracked === runId || tracked === 'pending:' + runId
       if (TERMINAL_STATES.has(status)) {
@@ -817,6 +882,7 @@ class OpenClawRuntimeManager {
     this.activeRuns.clear()
     this.activeSessions.clear()
     this.finishedRunSessions.clear()
+    this.uncertainAdmissions.clear()
     this.activeRunStatuses.clear()
     this.activeSessionStartedAt.clear()
     this.privateSessionChoices.clear()
@@ -854,35 +920,68 @@ class OpenClawRuntimeManager {
     const message = String(params.message || '')
     const agentId = desktopSessionOwner(sessionKey, params.agentId)
     if (!message.trim()) throw new Error('消息不能为空')
-    const previous = await this.runStatus({ sessionKey, agentId })
+    if (params.requestId !== undefined && (typeof params.requestId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(params.requestId))) {
+      throw new Error('消息编号无效')
+    }
+    const requestId = params.requestId || crypto.randomUUID()
+    const resources = validateTurnChoices(params.resourceChoices)
+    const previous = await this.readRunStatus(sessionKey, agentId, true)
+    const uncertain = this.uncertainAdmissions.get(requestId)
+    if (uncertain && uncertain.sessionKey !== sessionKey) throw new Error('该消息编号已被其他对话使用')
+    if (previous.active && previous.runId === requestId && !uncertain) return { runId: requestId, status: previous.status }
+    const finishedSession = this.finishedRunSessions.get(requestId)
+    if (finishedSession === sessionKey) return { runId: requestId, status: 'completed' }
+    if (uncertain || params.retryUncertain === true) {
+      const received = await this.readSubmittedTurnReceipt(sessionKey, agentId, requestId)
+      if (received === true) {
+        this.uncertainAdmissions.delete(requestId)
+        if (this.activeSessions.get(sessionKey) === requestId) this.activeRunStatuses.set(requestId, 'running')
+        if (!previous.active && previous.status !== 'unknown') this.rememberFinishedRun(requestId, sessionKey)
+        return { admitted: true, runId: requestId, status: previous.active || previous.status === 'unknown' ? 'started' : 'completed' }
+      }
+      // During a connection failure or an identity-free live projection the
+      // missing acknowledgment still owns the queue head. Never replay a turn
+      // automatically, nor on the assumption that an unavailable receipt is absent.
+      if (params.retryUncertain !== true || previous.active || previous.status === 'unknown' || received === undefined) {
+        return { admitted: null, runId: requestId, status: 'unknown' }
+      }
+    }
+    if (finishedSession || this.activeRuns.has(requestId)) throw new Error('该消息编号已被其他对话使用')
+    if (params.waitForIdle === true && (previous.active || previous.status === 'unknown')) {
+      return { admitted: false, status: previous.status === 'unknown' ? 'unavailable' : 'busy' }
+    }
     if (previous.status === 'unknown' && !previous.active) throw new Error('尚未确认这个对话的运行状态，请稍后重试')
     if (previous.active) throw new Error('该会话已有任务正在执行，请等待完成后再发送')
-    const requestId = crypto.randomUUID()
+    if (agentId === DIRECTOR_ID && this.directorNeedsInstall) await this.installDirector()
     const pendingId = 'pending:' + requestId
     this.activeSessions.set(sessionKey, pendingId)
     this.activeSessionStartedAt.set(sessionKey, Date.now())
     this.activeRuns.add(pendingId)
     this.emitStatus()
-    let sending = false
+    let submittedFingerprint
     try {
       await this.ensureEmployeeInstructions(agentId)
+      if (Object.keys(resources.experts || {}).length && !this.options.desktopToken) throw new Error('对话专家暂时不可用，请重试')
+      const toolChanges = await this.prepareToolChoices(agentId, sessionKey, resources, pendingId)
       const settings = this.sessionSettings(params, agentId, sessionKey)
       const runModel = params.usingAutomaticModel === true ? 'auto' : settings.model
-      await this.rpc('sessions.patch', {
-        key: sessionKey, ...(agentId ? { agentId } : {}),
-        ...this.gatewayModelSettings(runModel, params.deepThinking),
-        ...(params.permissionMode !== undefined ? { permissionMode: settings.permissionMode } : {}),
-      })
       const payload = { sessionKey, message, deliver: false, idempotencyKey: requestId }
       if (agentId) payload.agentId = agentId
       if (this.options.desktopToken) {
         const response = await fetch(`http://127.0.0.1:${this.options.backendPort}/api/agency/conversation-experts/resolve`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-SZYG-Desktop-Token': this.options.desktopToken },
-          body: JSON.stringify({ session_key: sessionKey, agent_id: agentId, message: message.slice(0, 8192) }),
+          body: JSON.stringify({ session_key: sessionKey, agent_id: agentId, message: message.slice(0, 8192),
+            ...(Object.keys(resources.experts || {}).length ? { choices: resources.experts } : {}),
+            ...(typeof params.locale === 'string' && /^[a-z]{2}(?:-[a-z0-9]{2,8})*$/i.test(params.locale) ? { locale: params.locale } : {}),
+          }),
           signal: AbortSignal.timeout(8000),
         })
-        if (!response.ok) throw new Error('对话专家暂时不可用，请重试')
+        if (!response.ok) {
+          const detail = response.status === 422 || response.status === 404 ? (await response.json().catch(() => ({}))).detail : ''
+          throw new Error(typeof detail === 'string' && detail ? detail : '对话专家暂时不可用，请重试')
+        }
         const experts = await response.json()
         if (experts.workContext) payload.workContext = experts.workContext
         this.options.onEvent?.({
@@ -890,6 +989,13 @@ class OpenClawRuntimeManager {
           payload: { sessionKey, agentId },
         })
       }
+      await this.rpc('sessions.patch', {
+        key: sessionKey, ...(agentId ? { agentId } : {}),
+        ...this.gatewayModelSettings(runModel, params.deepThinking),
+        ...(params.permissionMode !== undefined ? { permissionMode: settings.permissionMode } : {}),
+        ...toolChanges?.patch,
+      })
+      if (toolChanges) this.saveResourceChoices(sessionKey, toolChanges.choices)
       const hasAttachments = Array.isArray(params.attachments) && params.attachments.slice(0, 8).some(url =>
         typeof url === 'string' && /^\/api\/media\/files\/(image|audio|video)\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[a-z0-9]{2,5}$/i.test(url)
         && message.includes(`](${url})`))
@@ -922,8 +1028,11 @@ class OpenClawRuntimeManager {
         }
       }
       if (params.model !== undefined || params.permissionMode !== undefined) this.saveSessionSettings(sessionKey, settings)
-      sending = true
+      const fingerprint = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+      if (uncertain && uncertain.fingerprint !== fingerprint) throw new Error('这条消息的设置已经改变，请先核对对话记录')
+      submittedFingerprint = fingerprint
       const result = await this.rpc('chat.send', payload)
+      this.uncertainAdmissions.delete(requestId)
       const runId = String(result?.runId || requestId)
       this.activeRuns.delete(pendingId)
       const tracked = this.activeSessions.get(sessionKey)
@@ -937,8 +1046,15 @@ class OpenClawRuntimeManager {
     } catch (error) {
       // A dropped acknowledgment may follow a successful admission. Keep the
       // original request identity while native events and the projection catch up.
-      if (sending && /timed? ?out|timeout|disconnect|connection (?:closed|lost)|socket closed/i.test(String(error?.message))) {
+      if (submittedFingerprint && /timed? ?out|timeout|disconnect|connection (?:closed|lost)|socket closed/i.test(String(error?.message))) {
+        if (this.finishedRunSessions.get(requestId) === sessionKey) return { runId: requestId, status: 'completed' }
+        if (this.activeSessions.get(sessionKey) === requestId && !this.uncertainAdmissions.has(requestId)) {
+          return { runId: requestId, status: this.activeRunStatuses.get(requestId) || 'running' }
+        }
+        this.uncertainAdmissions.set(requestId, { sessionKey, fingerprint: submittedFingerprint })
+        if (this.uncertainAdmissions.size > 512) this.uncertainAdmissions.delete(this.uncertainAdmissions.keys().next().value)
         if (this.activeSessions.get(sessionKey) === pendingId) {
+          this.activeRunStatuses.set(requestId, 'unconfirmed')
           this.activeRuns.delete(pendingId)
           this.activeSessions.set(sessionKey, requestId)
           this.activeSessionStartedAt.set(sessionKey, Date.now())
@@ -946,12 +1062,45 @@ class OpenClawRuntimeManager {
           this.scheduleSessionReconciliation(sessionKey)
         }
         this.emitStatus()
-        return { runId: requestId, status: 'unknown' }
+        return { runId: requestId, status: 'unknown', ...(params.waitForIdle === true ? { admitted: null } : {}) }
       }
       this.clearTrackedRun(sessionKey, pendingId)
       this.emitStatus()
+      if (params.waitForIdle === true && error instanceof SessionResourcesBusyError) return { admitted: false, status: 'busy' }
       throw error
     }
+  }
+
+  async readSubmittedTurnReceipt(sessionKey, agentId, requestId) {
+    const userKey = requestId + ':user'
+    if (sessionKey.includes(':dashboard:incognito-')) {
+      try {
+        const result = await this.rpc('chat.history', { sessionKey, agentId, limit: 200, maxChars: 1 })
+        if (!Array.isArray(result?.messages)) return undefined
+        if (result.messages.some(row => row.role === 'user' && row.__openclaw?.idempotencyKey === userKey)) return true
+        // A partial history window cannot rule out an older submission.
+        if (result.messages.length >= 200 || result.hasMore || result.truncated) return undefined
+        return false
+      } catch { return undefined }
+    }
+    // The pinned desktop Gateway records consumed inputs as <runId>:user and
+    // queued inputs by runId. Look only at exact identifiers in this employee's
+    // journal; no transcript text or inference request is read or replayed.
+    let database
+    try {
+      const { DatabaseSync } = require('node:sqlite')
+      const file = path.join(this.stateDir, 'agents', agentId, 'agent', 'openclaw-agent.sqlite')
+      database = new DatabaseSync(file, {readOnly: true})
+      return Boolean(database.prepare(`
+        SELECT 1 FROM transcript_event_identities AS event
+        JOIN session_windows AS window ON window.session_id = event.session_id
+        WHERE window.session_key = ? AND event.message_idempotency_key = ?
+        UNION ALL SELECT 1 FROM session_pending_inputs WHERE session_key = ? AND run_id = ?
+        UNION ALL SELECT 1 FROM session_input_completions WHERE session_key = ? AND run_id = ?
+        LIMIT 1
+      `).get(sessionKey, userKey, sessionKey, requestId, sessionKey, requestId))
+    } catch { return undefined }
+    finally { database?.close() }
   }
 
   rememberFinishedRun(runId, sessionKey) {
@@ -974,12 +1123,13 @@ class OpenClawRuntimeManager {
     return this.readRunStatus(sessionKey, agentId)
   }
 
-  async readRunStatus(sessionKey, agentId) {
+  async readRunStatus(sessionKey, agentId, forSend = false) {
     const local = () => {
       const tracked = this.activeSessions.get(sessionKey)
       const pending = tracked?.startsWith('pending:')
-      return { sessionKey, agentId, active: Boolean(tracked), runId: pending ? null : tracked || null,
-        status: pending ? 'queued' : tracked ? this.activeRunStatuses.get(tracked) || 'running' : 'idle' }
+      const uncertain = this.activeRunStatuses.get(tracked) === 'unconfirmed'
+      return { sessionKey, agentId, active: Boolean(tracked), runId: pending || uncertain ? null : tracked || null,
+        status: pending ? 'queued' : uncertain ? 'unknown' : tracked ? this.activeRunStatuses.get(tracked) || 'running' : 'idle' }
     }
     const tracked = this.activeSessions.get(sessionKey)
     if (tracked?.startsWith('pending:')) return local()
@@ -998,16 +1148,22 @@ class OpenClawRuntimeManager {
     if (!row || (row.key && row.key !== sessionKey) || (row.agentId && agentId && row.agentId !== agentId)) {
       return { ...local(), status: 'unknown' }
     }
+    if (forSend) assertWritableSession(row)
     const ids = Array.isArray(row.activeRunIds) ? row.activeRunIds.filter(id => typeof id === 'string' && id) : []
     const state = String(row.status || row.runStatus || '').toLowerCase()
     const liveStates = ['queued', 'running', 'thinking', 'working', 'waiting_approval', 'blocked']
     const active = row.hasActiveRun === true || ids.length > 0 || (row.hasActiveRun !== false && liveStates.includes(state))
     if (active) {
-      const runId = ids.length === 1 ? ids[0] : ids.includes(tracked) ? tracked : !ids.length ? tracked || null : null
+      const confirmedTracked = this.activeRunStatuses.get(tracked) !== 'unconfirmed'
+      const runId = ids.length === 1 ? ids[0] : ids.includes(tracked) ? tracked : !ids.length && confirmedTracked ? tracked || null : null
+      if (runId && ids.includes(runId)) {
+        if (this.uncertainAdmissions.get(runId)?.sessionKey === sessionKey) this.uncertainAdmissions.delete(runId)
+        if (runId === tracked && !confirmedTracked) this.activeRunStatuses.set(runId, 'running')
+      }
       if (runId && this.finishedRunSessions.has(runId)) return { ...local(), status: 'unknown' }
       if (runId && runId !== tracked) {
         if (tracked) {
-          this.rememberFinishedRun(tracked, sessionKey)
+          if (confirmedTracked) this.rememberFinishedRun(tracked, sessionKey)
           this.clearTrackedRun(sessionKey, tracked)
         }
         this.activeSessions.set(sessionKey, runId)
@@ -1021,7 +1177,7 @@ class OpenClawRuntimeManager {
     // A new dispatch may not be visible in SQLite yet.
     if (tracked && Date.now() - (this.activeSessionStartedAt.get(sessionKey) || 0) < 5000) return local()
     if (tracked) {
-      this.rememberFinishedRun(tracked, sessionKey)
+      if (this.activeRunStatuses.get(tracked) !== 'unconfirmed') this.rememberFinishedRun(tracked, sessionKey)
       this.clearTrackedRun(sessionKey, tracked)
       this.emitStatus()
     }
@@ -1082,6 +1238,20 @@ class OpenClawRuntimeManager {
     atomicWriteJson(this.botStatePath, value)
   }
 
+  async restrictDirectorVideoModels(request) {
+    // Native video_generate can discover separately configured provider keys.
+    // This employee's video generation always goes through the metered business MCP.
+    const snapshot = await request('config.get', {})
+    const entry = snapshot.config?.agents?.entries?.[DIRECTOR_ID]
+    if (!entry || !snapshot.hash) throw new Error('暂时无法确认视频导演的模型设置')
+    const deny = entry.tools?.deny || []
+    if (deny.includes('video_generate')) return
+    await request('config.patch', {
+      baseHash: snapshot.hash,
+      raw: JSON.stringify({agents: {entries: {[DIRECTOR_ID]: {tools: {deny: [...deny, 'video_generate']}}}}}),
+    })
+  }
+
   async installDirector() {
     // Use the native roster mutation to migrate an implicit single-agent
     // installation without reassigning its past conversations or routines.
@@ -1096,6 +1266,7 @@ class OpenClawRuntimeManager {
         this.directorNeedsInstall = false
         return
       }
+      if (registered) await this.restrictDirectorVideoModels(request)
       const instructions = fs.readFileSync(path.join(__dirname, 'director.md'), 'utf8').trim()
       const digest = value => crypto.createHash('sha256').update(value).digest('hex')
       const version = digest(instructions)
@@ -1138,10 +1309,11 @@ class OpenClawRuntimeManager {
       // can be resumed after a crash without duplicating the native agent.
       this.storeProfile(DIRECTOR_ID, { ...profile, creationComplete: false, promptApplied: false })
       if (!registered) {
-        copyTemplateDirectory(path.join(__dirname, 'workspace-template'), workspace)
+        copyTemplateDirectory(WORKSPACE_TEMPLATE_DIR, workspace)
         await request('agents.create', {
           name: DIRECTOR_ID, workspace, model: this.gatewayModelSettings(profile.model).model,
         })
+        await this.restrictDirectorVideoModels(request)
       }
       if (registered?.name !== profile.name) {
         await request('agents.update', { agentId: DIRECTOR_ID, name: profile.name })
@@ -1182,9 +1354,12 @@ class OpenClawRuntimeManager {
   async sessionDirectorRenders(params) {
     const key = String(params.sessionKey || '')
     const agentId = desktopSessionOwner(key, params.agentId)
-    if (agentId !== DIRECTOR_ID) return { jobs: [] }
-    const { messages } = await this.rpc('sessions.get', { key, agentId, limit: 200 })
-    return { jobs: directorRenderJobs(Array.isArray(messages) ? messages : []) }
+    if (agentId !== DIRECTOR_ID) return { jobs: [], outputs: [] }
+    // Keep nested MCP receipts intact here; only proven task identifiers leave this process.
+    const request = this.client ? this.client.request.bind(this.client) : this.rpc.bind(this)
+    const { messages } = await request('sessions.get', { key, agentId, limit: 200 })
+    const outputs = directorRenderOutputs(Array.isArray(messages) ? messages : [])
+    return { jobs: outputs.filter(item => item.kind === 'render').map(item => item.id), outputs }
   }
 
   sessionChoices(key, field) {
@@ -1192,17 +1367,18 @@ class OpenClawRuntimeManager {
     return this.loadBotMetadata().sessions[key]?.[field] || {}
   }
 
-  saveSessionChoices(key, field, choices) {
+  saveResourceChoices(key, choices) {
+    if (!Object.keys(choices).length) return
     if (key.includes(':dashboard:incognito-')) {
-      this.privateSessionChoices.set(key, { ...this.privateSessionChoices.get(key), [field]: choices })
+      this.privateSessionChoices.set(key, { ...this.privateSessionChoices.get(key), ...choices })
       return
     }
     const metadata = this.loadBotMetadata()
-    metadata.sessions[key] = { ...metadata.sessions[key], [field]: choices }
+    metadata.sessions[key] = { ...metadata.sessions[key], ...choices }
     this.saveBotMetadata(metadata)
   }
 
-  async sessionSkillState(agentId, key) {
+  async sessionSkillState(agentId, key, sessionRead) {
     if (typeof agentId !== 'string' || !/^[a-z0-9_-]+$/i.test(agentId)) throw new Error('请选择当前员工')
     if (key !== undefined) desktopSessionOwner(key, agentId)
     // The renderer projection redacts keys such as "1password" and truncates large
@@ -1210,7 +1386,7 @@ class OpenClawRuntimeManager {
     const request = this.client ? this.client.request.bind(this.client) : this.rpc.bind(this)
     const [status, description] = await Promise.all([
       request('skills.status', { agentId, ...(key ? { sessionKey: key } : {}) }),
-      key ? request('sessions.describe', { key, agentId }) : null,
+      sessionRead || (key ? request('sessions.describe', { key, agentId }) : null),
     ])
     const session = description?.session
     if (key && (session?.key !== key || session.agentId !== agentId)) throw new Error('找不到该员工的对话')
@@ -1244,33 +1420,29 @@ class OpenClawRuntimeManager {
   changeSkillSelection({ agentId, sessionKey, name }, attach) {
     desktopSessionOwner(sessionKey, agentId)
     if (!validSkillKey(name)) throw new Error('技能名称无效')
-    return this.serializeMutation('session:' + sessionKey, async () => {
-      const state = await this.sessionSkillState(agentId, sessionKey)
-      const { session, skills } = state
-      if (session.archived || session.sendDisabledReason || session.sharingRole === 'viewer') throw new Error('此对话不可修改')
-      if (session.hasActiveRun || this.activeSessions.has(sessionKey)) throw new Error('请等待当前回复完成后再更改技能')
-      const choices = this.sessionChoices(sessionKey, 'skillChoices')
-      const skill = skills.find(row => row.name === name)
+    return this.changeToolChoices(agentId, sessionKey, 'skills', name, attach)
+  }
+
+  planSkillChoices(sessionKey, state, changes) {
+    const current = this.sessionChoices(sessionKey, 'skillChoices')
+    const choices = { ...current }
+    const overrides = { ...state.session.toolOverrides?.skills }
+    let changed = false
+    for (const [name, attach] of Object.entries(changes)) {
+      const skill = state.skills.find(row => row.name === name)
       if (!skill) throw new Error('当前员工没有可用的这个技能')
       const skillKey = skill.skillKey || name
-      const before = session.toolOverrides ?? null
-      const overrides = { ...before?.skills }
       if (attach && overrides[skillKey] === false && choices[name] !== false) throw new Error('当前对话已限制此技能')
-      if (choices[name] === attach || (!attach && choices[name] !== true)) return { selected: this.selectedSkills(state, choices) }
-      const next = { ...choices, [name]: attach }
-      // A positive native override grants a skill even outside the agent policy. Restore base policy on attach.
+      if (choices[name] === attach || (!attach && choices[name] !== true)) continue
+      choices[name] = attach
+      changed = true
+      // Restore base policy; a positive native override could grant additional access.
       if (attach) delete overrides[skillKey]
       else overrides[skillKey] = false
-      const updated = { ...before, skills: overrides }
-      const changed = { ...state, session: { ...session, toolOverrides: updated } }
-      const selected = this.selectedSkills(changed, next)
-      if (JSON.stringify(selected.join(', ')).length > 128) throw new Error('所选技能名称超出本轮可传递的长度，请先移除一个技能')
-      await this.rpc('sessions.patch', {
-        key: sessionKey, agentId, expectedSessionId: session.sessionId, expectedToolOverrides: before, toolOverrides: updated,
-      })
-      this.saveSessionChoices(sessionKey, 'skillChoices', next)
-      return { selected }
-    })
+    }
+    const selected = this.selectedSkills({ ...state, session: {toolOverrides: {skills: overrides}} }, choices)
+    if (JSON.stringify(selected.join(', ')).length > 128) throw new Error('所选技能名称超出本轮可传递的长度，请先移除一个技能')
+    return { selection: {selected}, overrides: changed ? {skills: overrides} : {}, choices: changed ? {skillChoices: choices} : {} }
   }
 
   async businessCapabilityCatalog() {
@@ -1293,13 +1465,13 @@ class OpenClawRuntimeManager {
     }))
   }
 
-  async sessionCapabilityState(agentId, key) {
+  async sessionCapabilityState(agentId, key, sessionRead) {
     if (typeof agentId !== 'string' || !/^[a-z0-9_-]+$/i.test(agentId)) throw new Error('请选择当前员工')
     if (key !== undefined) desktopSessionOwner(key, agentId)
     const request = this.client ? this.client.request.bind(this.client) : this.rpc.bind(this)
     const [catalog, description] = await Promise.all([
       this.businessCapabilityCatalog(),
-      key ? request('sessions.describe', { key, agentId }) : null,
+      sessionRead || (key ? request('sessions.describe', { key, agentId }) : null),
     ])
     const session = description?.session
     if (key && (session?.key !== key || session.agentId !== agentId)) throw new Error('找不到该员工的对话')
@@ -1337,33 +1509,63 @@ class OpenClawRuntimeManager {
   changeCapabilitySelection({ agentId, sessionKey, name }, attach) {
     desktopSessionOwner(sessionKey, agentId)
     if (!validSkillKey(name)) throw new Error('应用能力名称无效')
+    return this.changeToolChoices(agentId, sessionKey, 'capabilities', name, attach)
+  }
+
+  planCapabilityChoices(sessionKey, state, changes) {
+    const choices = { ...this.sessionChoices(sessionKey, 'capabilityChoices') }
+    const deny = new Set(state.deny)
+    let changed = false
+    let nativeChanged = false
+    for (const [name, attach] of Object.entries(changes)) {
+      if (!state.capabilities.some(capability => capability.name === name)) throw new Error('当前员工没有可用的这个应用能力')
+      if (attach && deny.has(name) && choices[name] !== false) throw new Error('当前对话已限制此应用能力')
+      if (choices[name] === attach || (!attach && choices[name] !== true)) continue
+      choices[name] = attach
+      changed = true
+      // Only restore this chat's own previous exclusion.
+      if (attach && deny.delete(name)) nativeChanged = true
+      if (!attach && !deny.has(name)) { deny.add(name); nativeChanged = true }
+    }
+    const selection = this.selectedCapabilities({ ...state, deny: [...deny] }, choices)
+    if (JSON.stringify(selection.selected.join(', ')).length > 128) throw new Error('本轮加载的应用能力超出长度限制，请先移除一项')
+    const mcpToolsDeny = { ...state.session.toolOverrides?.mcpToolsDeny }
+    if (deny.size) mcpToolsDeny[BUSINESS_MCP_SERVER] = [...deny]
+    else delete mcpToolsDeny[BUSINESS_MCP_SERVER]
+    return { selection, overrides: nativeChanged ? {mcpToolsDeny} : {}, choices: changed ? {capabilityChoices: choices} : {} }
+  }
+
+  async prepareToolChoices(agentId, sessionKey, resources, pendingId) {
+    const wantsSkills = Object.keys(resources.skills || {}).length > 0
+    const wantsCapabilities = Object.keys(resources.capabilities || {}).length > 0
+    if (!wantsSkills && !wantsCapabilities) return null
+    const request = this.client ? this.client.request.bind(this.client) : this.rpc.bind(this)
+    const sessionRead = request('sessions.describe', {key: sessionKey, agentId})
+    const [skillState, capabilityState] = await Promise.all([
+      wantsSkills ? this.sessionSkillState(agentId, sessionKey, sessionRead) : null,
+      wantsCapabilities ? this.sessionCapabilityState(agentId, sessionKey, sessionRead) : null,
+    ])
+    const session = (skillState || capabilityState).session
+    assertWritableSession(session)
+    const tracked = this.activeSessions.get(sessionKey)
+    if (session.hasActiveRun || (tracked && tracked !== pendingId)) throw new SessionResourcesBusyError('请等待当前回复完成后再更改对话资源')
+    const skills = skillState && this.planSkillChoices(sessionKey, skillState, resources.skills)
+    const capabilities = capabilityState && this.planCapabilityChoices(sessionKey, capabilityState, resources.capabilities)
+    const overrides = { ...skills?.overrides, ...capabilities?.overrides }
+    const before = session.toolOverrides ?? null
+    const patch = Object.keys(overrides).length ? {
+      expectedSessionId: session.sessionId, expectedToolOverrides: before, toolOverrides: { ...before, ...overrides },
+    } : {}
+    return { patch, choices: { ...skills?.choices, ...capabilities?.choices },
+      skills: skills?.selection, capabilities: capabilities?.selection }
+  }
+
+  changeToolChoices(agentId, sessionKey, group, name, attach) {
     return this.serializeMutation('session:' + sessionKey, async () => {
-      const state = await this.sessionCapabilityState(agentId, sessionKey)
-      const { session, capabilities, deny } = state
-      if (session.archived || session.sendDisabledReason || session.sharingRole === 'viewer') throw new Error('此对话不可修改')
-      if (session.hasActiveRun || this.activeSessions.has(sessionKey)) throw new Error('请等待当前回复完成后再更改应用能力')
-      if (!capabilities.some(capability => capability.name === name)) throw new Error('当前员工没有可用的这个应用能力')
-      const choices = this.sessionChoices(sessionKey, 'capabilityChoices')
-      const wasDenied = deny.includes(name)
-      if (attach && wasDenied && choices[name] !== false) throw new Error('当前对话已限制此应用能力')
-      if (choices[name] === attach || (!attach && choices[name] !== true)) return this.selectedCapabilities(state, choices)
-      const next = { ...choices, [name]: attach }
-      const nextDeny = attach ? deny.filter(tool => tool !== name) : [...new Set([...deny, name])]
-      const selection = this.selectedCapabilities({ capabilities, deny: nextDeny }, next)
-      if (JSON.stringify(selection.selected.join(', ')).length > 128) throw new Error('本轮加载的应用能力超出长度限制，请先移除一项')
-      // Adding an application tool only restores this chat's own previous
-      // exclusion. It must never grant additional native tool access.
-      if (wasDenied !== nextDeny.includes(name)) {
-        const before = session.toolOverrides ?? null
-        const mcpToolsDeny = { ...before?.mcpToolsDeny, [BUSINESS_MCP_SERVER]: nextDeny }
-        if (!nextDeny.length) delete mcpToolsDeny[BUSINESS_MCP_SERVER]
-        await this.rpc('sessions.patch', {
-          key: sessionKey, agentId, expectedSessionId: session.sessionId, expectedToolOverrides: before,
-          toolOverrides: { ...before, mcpToolsDeny },
-        })
-      }
-      this.saveSessionChoices(sessionKey, 'capabilityChoices', next)
-      return selection
+      const change = await this.prepareToolChoices(agentId, sessionKey, { [group]: { [name]: attach } })
+      if (Object.keys(change.patch).length) await this.rpc('sessions.patch', {key: sessionKey, agentId, ...change.patch})
+      this.saveResourceChoices(sessionKey, change.choices)
+      return change[group]
     })
   }
 
@@ -1374,7 +1576,7 @@ class OpenClawRuntimeManager {
     if (!Array.isArray(result[key])) return result
     return { ...result, [key]: result[key].map(row => {
       const sessionKey = row.key || row.sessionKey
-      const canConfigure = isDesktopSession(sessionKey)
+      const canConfigure = isDesktopSession(sessionKey) && !row.archived && !row.sendDisabledReason && row.sharingRole !== 'viewer'
       const agentId = /^agent:([a-z0-9_-]+):/i.exec(sessionKey)?.[1] || row.agentId
       const pref = sessions[sessionKey]
       const id = String(row.model || '').replace(/^xiaoyu-managed\//, '')
@@ -1491,7 +1693,7 @@ class OpenClawRuntimeManager {
     // Preserve the full document even when it exceeds renderer string limits.
     const result = await request('agents.files.get', params)
     const file = result.file
-    const previous = file?.content || fs.readFileSync(path.join(__dirname, 'workspace-template', 'AGENTS.md'), 'utf8')
+    const previous = file?.content || fs.readFileSync(path.join(WORKSPACE_TEMPLATE_DIR, 'AGENTS.md'), 'utf8')
     const content = managedInstructions(previous, profile)
     if (content !== file?.content) {
       await request('agents.files.set', { ...params, content, ...(file?.hash ? {expectedHash: file.hash} : {expectedMissing: true}) })
@@ -1539,7 +1741,7 @@ class OpenClawRuntimeManager {
       }
       this.storeProfile(agentId, { ...profile, creationPending: true })
       if (!alreadyCreated) {
-        copyTemplateDirectory(path.join(__dirname, 'workspace-template'), workspace)
+        copyTemplateDirectory(WORKSPACE_TEMPLATE_DIR, workspace)
         // The Gateway derives the ID from name and rejects names made solely of
         // CJK characters. Reserve an opaque ID, then set its display name.
         await this.rpc('agents.create', {

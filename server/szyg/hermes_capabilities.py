@@ -162,6 +162,9 @@ def _geo_audit_body(args: dict[str, Any]) -> dict[str, Any]:
 
 def _capabilities() -> list[Capability]:
     from szyg.director_capabilities import director_capabilities
+    from szyg.api.managed_video_routes import ManagedVideoCreate
+
+    video_input = ManagedVideoCreate.model_json_schema()
     scalar = {"type": "string"}
     return [
         *director_capabilities(),
@@ -170,8 +173,17 @@ def _capabilities() -> list[Capability]:
         Capability("employee.reply", "content", "数字员工文本答复", "以指定员工的岗位和职责处理文本任务，不授予桌面工具权限。", risk="generation", custom="employee_reply", parameters={"prompt": scalar, "employee_id": scalar}),
         Capability("content.copy.generate", "content", "生成营销文案", "根据需求生成一到十条可编辑营销文案。", method="POST", path="/api/content/copy/generate", risk="generation", body_builder=_body("prompt", "copy_type", "count", "min_words", "max_words"), timeout=180, parameters={"prompt": scalar, "copy_type": scalar, "count": {"type": "integer", "default": 5}, "min_words": {"type": "integer", "default": 80}, "max_words": {"type": "integer", "default": 160}}),
         Capability("content.image.generate", "content", "生成图片", "根据描述和视觉风格生成一到四张图片并保存到本机。", method="POST", path="/api/image/generate", risk="generation", body_builder=_body("prompt", "size", "count", "style"), timeout=240, parameters={"prompt": scalar, "size": scalar, "count": {"type": "integer", "default": 1}, "style": scalar}),
-        Capability("content.video.create", "content", "创建视频生成任务", "根据最终提示、时长、比例和参考图片创建视频任务。", method="POST", path="/api/video/create", risk="generation", confirmation_required=True, body_builder=_body("prompt", "duration", "size", "ratio", "count", "native_audio", "prompt_optimize", "final_prompt", "model", "image_url"), timeout=180, parameters={"prompt": scalar, "duration": {"type": "integer", "default": 6}, "size": scalar, "ratio": scalar, "count": {"type": "integer", "default": 1}, "native_audio": {"type": "boolean", "default": False}, "final_prompt": scalar, "image_url": scalar}),
-        Capability("content.video.status", "content", "查询视频生成进度", "查询视频任务状态，并在完成后返回本地素材信息。", path_builder=lambda args: f"/api/video/task/{quote(_safe_id(args.get('task_id'), '任务 ID'))}", query_keys=("model",), parameters={"task_id": scalar, "model": scalar}),
+        Capability("content.video.capabilities", "content", "查看账号的视频生成能力",
+                   "免费查询当前小妤账号的 AI 视频通道、时长、画幅和积分规则。用户询问能否生成视频时使用。",
+                   path="/api/video/managed/capabilities"),
+        Capability("content.video.create", "content", "用小妤积分生成视频",
+                   "通过小妤账号生成视频或动态镜头。确认后提交，同一批次重试沿用原 request_id。image_url 可用本机图片素材链接，提交后用 content.video.status 查询每个 task_id。",
+                   method="POST", path="/api/video/managed/tasks", risk="generation", confirmation_required=True,
+                   body_builder=dict, timeout=240, parameters=video_input["properties"], required=tuple(video_input["required"])),
+        Capability("content.video.status", "content", "查询视频进度并领取成片",
+                   "查询已提交的小妤视频任务。完成时返回本机可播放、剪辑和交付的 video_url。",
+                   path_builder=lambda args: f"/api/video/managed/tasks/{_safe_id(args.get('task_id'), '任务 ID')}",
+                   parameters={"task_id": scalar}, required=("task_id",)),
         Capability("materials.inspect", "materials", "理解对话素材", "看懂本机图片、抽查视频画面或转写音轨。仅使用用户提供的 /api/media/files/ 素材链接。需要读图、给画面反馈或提取语音时先调用此能力，再根据结果回答。图片和视频视觉使用 visual，音频或视频语音使用 audio，明确要求同时理解视频画面与语音时使用 both。视频画面是抽样，语音最多转写前两分钟。", method="POST", path="/api/media/conversation-inspect", risk="analysis", body_builder=_body("source", "question", "focus"), timeout=330, parameters={"source": {"type": "string", "description": "用户提供的本机素材链接"}, "question": {"type": "string", "description": "用户要从画面确认的内容，不带其他对话信息"}, "focus": {"type": "string", "enum": ["auto", "visual", "audio", "both"]}}, required=("source",)),
 
         Capability("knowledge.search", "knowledge", "检索企业知识库", "使用 RAG 从当前企业知识库返回高相关事实和来源。", path="/api/knowledge/search", query_keys=("q", "top_k", "collection"), parameters={"q": scalar, "top_k": {"type": "integer", "default": 5}, "collection": scalar}),

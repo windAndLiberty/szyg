@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type Dispatch, type KeyboardEvent, type MouseEvent, type SetStateAction } from 'react'
-import { ArrowUp, BrainCircuit, Check, ChevronUp, LoaderCircle, Mic, Paperclip, Plus, Puzzle, Search, ShieldAlert, ShieldCheck, Square, Wrench, X } from 'lucide-react'
+import { ArrowUp, BrainCircuit, Check, ChevronUp, ListPlus, LoaderCircle, Mic, Paperclip, Plus, Puzzle, Search, ShieldAlert, ShieldCheck, Square, Wrench, X } from 'lucide-react'
 import { useKeepAlivePageActive } from '@/lib/hooks'
 import { useI18n } from '@/lib/i18n'
 import type { useConversationExperts } from '@/lib/useConversationExperts'
@@ -15,7 +15,8 @@ const addCategories = {
   skills: { label:'composer.skills', search:'composer.searchSkill' },
   capabilities: { label:'composer.capabilities', search:'composer.searchCapability' },
 } as const
-type AddCategory = keyof typeof addCategories
+export type ComposerResourceKind = keyof typeof addCategories
+export type ComposerResourceChanges = Partial<Record<ComposerResourceKind, Record<string, boolean>>>
 type Props = {
   value: string
   onChange: (value: string) => void
@@ -41,32 +42,65 @@ type Props = {
   reasoningFixed: boolean
   onReasoningChange: () => void
   experts: ReturnType<typeof useConversationExperts>
+  resourceChanges: ComposerResourceChanges
+  onResourceChange: (kind: ComposerResourceKind, name: string, selected: boolean) => void
 }
 const accessLabels = { guarded: 'composer.guarded', workspace: 'composer.workspace', 'read-only': 'composer.readOnly', full: 'employee.fullAccess' } as const
 
+function draftSelection(current: string[], changes?: Record<string, boolean>) {
+  if (!changes) return current
+  const selected = new Set(current)
+  for (const [name, include] of Object.entries(changes)) {
+    if (include) selected.add(name)
+    else selected.delete(name)
+  }
+  return Array.from(selected)
+}
+
 export default function EmployeeComposer(props: Props) {
   const { t } = useI18n()
-  const { experts, access, model } = props
+  const { experts, access, model, resourceChanges = {} } = props
   const [panel, setPanel] = useState<Panel | null>(null)
   const [query, setQuery] = useState('')
-  const [category, setCategory] = useState<AddCategory>('experts')
+  const [category, setCategory] = useState<ComposerResourceKind>('experts')
   const popup = useRef<HTMLDivElement>(null)
   const opener = useRef<HTMLButtonElement | null>(null)
   const popupId = useId()
   const pageActive = useKeepAlivePageActive()
   const voice = useDictation(pageActive && !props.disabled, props.onTranscribed)
+  const input = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const media = useEmployeeMedia(pageActive && !props.disabled, props.assets, props.onAssetsChange)
   const resourceOptions = {agentId:props.agentId,sessionKey:props.sessionKey,createSession:props.createSession,
     disabled:props.disabled || props.settingsDisabled || props.readOnly}
-  const skills = useConversationResources('skills', resourceOptions)
-  const capabilities = useConversationResources('capabilities', resourceOptions)
+  const skills = useConversationResources('skills', resourceOptions, Boolean(resourceChanges.skills))
+  const capabilities = useConversationResources('capabilities', resourceOptions, Boolean(resourceChanges.capabilities))
   const resourceBusy = skills.busy || capabilities.busy || experts.busy
+  const selectedExperts = draftSelection(experts.active.map(item => item.slug), resourceChanges.experts)
+  const selectedSkills = draftSelection(skills.selected, resourceChanges.skills)
+  const selectedCapabilities = draftSelection(capabilities.selected, resourceChanges.capabilities)
+  const expertDetails = new Map([...experts.catalog, ...experts.active].map(expert => [expert.slug, expert]))
+  const capabilityTitles = { ...Object.fromEntries(capabilities.catalog.map(item => [item.name, item.title])), ...capabilities.titles }
+  const missingExpertLabel = selectedExperts.some(slug => !expertDetails.has(slug))
+  const missingCapabilityLabel = selectedCapabilities.some(name => !capabilityTitles[name])
+  const loadCapabilities = capabilities.loadCatalog
+  useEffect(() => {
+    if (pageActive && missingExpertLabel) void experts.loadCatalog()
+  }, [pageActive, missingExpertLabel, experts.loadCatalog])
+  useEffect(() => {
+    if (pageActive && missingCapabilityLabel) void loadCapabilities()
+  }, [pageActive, missingCapabilityLabel, loadCapabilities])
   const voiceBusy = voice.state !== 'idle'
-  const canSend = !props.disabled && !props.settingsDisabled && !props.sending && !voiceBusy && (!!props.value.trim() || media.assets.length > 0) && !resourceBusy && !media.busy
+  const hasDraft = Boolean(props.value.trim()) || media.assets.length > 0
+  const canSend = !props.disabled && !props.settingsDisabled && !voiceBusy && hasDraft && !resourceBusy && !media.busy
+  const sendLabel = t(props.sending ? 'composer.queueMessage' : '发送')
+  const showStop = props.sending && Boolean(props.onStop)
   function send() {
     if (!canSend) return
-    if (props.onSend(media.message(props.value))) media.clear()
+    if (props.onSend(media.message(props.value))) {
+      media.clear()
+      input.current?.focus({preventScroll: true})
+    }
   }
   const availableModels = [['auto', t('composer.auto')], ...employeeModels]
   const modelName = availableModels.find(([id]) => id === model)?.[1] || model
@@ -75,11 +109,23 @@ export default function EmployeeComposer(props: Props) {
 
   const isCapability = category === 'capabilities'
   const resource = isCapability ? capabilities : skills
+  const selectedResources = isCapability ? selectedCapabilities : selectedSkills
   const ResourceIcon = isCapability ? Wrench : Puzzle
   const shownResources = resource.catalog.filter(item => [item.name, item.title, item.domain, item.description].join(' ').toLocaleLowerCase().includes(search))
   const searchLabel = t(addCategories[category].search)
 
-  function chooseCategory(next: AddCategory) {
+  function changeResource(kind: ComposerResourceKind, name: string, selected: boolean) {
+    if (props.disabled || props.settingsDisabled || resourceBusy) return
+    if (props.sending || Object.keys(resourceChanges).length) {
+      props.onResourceChange(kind, name, selected)
+      return
+    }
+    const action = selected ? 'attach' : 'detach'
+    if (kind === 'experts') void experts[action](name)
+    else void (kind === 'skills' ? skills : capabilities).change(action, name)
+  }
+
+  function chooseCategory(next: ComposerResourceKind) {
     setCategory(next)
     setQuery('')
     if (next === 'experts') void experts.loadCatalog()
@@ -155,30 +201,34 @@ export default function EmployeeComposer(props: Props) {
       </div>}
       {media.busy && <div className="composer-notice composer-voice" role="status"><LoaderCircle size={14} className="animate-spin"/>{t('director.importing')}</div>}
       {props.readOnly && <p className="composer-notice">{t('employee.historyOnly')}</p>}
-      {experts.active.length > 0 && <div className="composer-chips">
-        {experts.active.map(expert => <button type="button" key={expert.slug} className="composer-chip"
-          disabled={props.disabled || props.settingsDisabled || experts.busy} onClick={() => void experts.detach(expert.slug)}
-          aria-label={t('composer.removeExpert', {name:expert.name})} title={expert.source === 'auto' ? t('composer.autoExpert') : expert.description}>
-          <span>{expert.name}</span><X size={13} aria-hidden="true"/>
-        </button>)}
+      {selectedExperts.length > 0 && <div className="composer-chips">
+        {selectedExperts.map(slug => {
+          const expert = expertDetails.get(slug)
+          const label = expert?.name || slug
+          return <button type="button" key={slug} className="composer-chip" disabled={props.disabled || props.settingsDisabled || resourceBusy}
+            onClick={() => changeResource('experts', slug, false)} aria-label={t('composer.removeExpert', {name:label})}
+            title={expert && 'source' in expert && expert.source === 'auto' ? t('composer.autoExpert') : expert?.description}>
+            <span>{label}</span><X size={13} aria-hidden="true"/>
+          </button>
+        })}
       </div>}
-      {skills.selected.length > 0 && <div className="composer-chips">
-        {skills.selected.map(name => <button type="button" key={name} className="composer-chip"
-          disabled={props.disabled || props.settingsDisabled || skills.busy}
-          onClick={() => void skills.change('detach',name)} aria-label={t('composer.removeSkill',{name})}>
+      {selectedSkills.length > 0 && <div className="composer-chips">
+        {selectedSkills.map(name => <button type="button" key={name} className="composer-chip"
+          disabled={props.disabled || props.settingsDisabled || resourceBusy}
+          onClick={() => changeResource('skills', name, false)} aria-label={t('composer.removeSkill',{name})}>
           <Puzzle size={13} aria-hidden="true"/><span>{name}</span><X size={13} aria-hidden="true"/>
         </button>)}
       </div>}
-      {capabilities.selected.length > 0 && <div className="composer-chips">
-        {capabilities.selected.map(name => {
-          const title = capabilities.titles[name] || name
+      {selectedCapabilities.length > 0 && <div className="composer-chips">
+        {selectedCapabilities.map(name => {
+          const title = capabilityTitles[name] || name
           return <button type="button" key={name} className="composer-chip" disabled={props.disabled || props.settingsDisabled || resourceBusy}
-            onClick={() => void capabilities.change('detach',name)} aria-label={t('composer.removeCapability',{name:title})}>
+            onClick={() => changeResource('capabilities', name, false)} aria-label={t('composer.removeCapability',{name:title})}>
             <Wrench size={13} aria-hidden="true"/><span>{title}</span><X size={13} aria-hidden="true"/>
           </button>
         })}
       </div>}
-      <textarea rows={2} aria-label={t('composer.draft')} placeholder={t(props.director ? 'director.placeholder' : '交代目标、资料和完成标准…')} value={props.value}
+      <textarea ref={input} rows={2} aria-label={t('composer.draft')} placeholder={t(props.sending ? 'composer.nextDraft' : props.director ? 'director.placeholder' : '交代目标、资料和完成标准…')} value={props.value}
         disabled={props.disabled} onChange={event => props.onChange(event.target.value)} onPaste={event => {
           if (props.settingsDisabled) return
           const files = Array.from(event.clipboardData.files).filter(file => /^(image|audio|video)\//.test(file.type))
@@ -188,7 +238,7 @@ export default function EmployeeComposer(props: Props) {
         }} onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
             event.preventDefault()
-            send()
+            if (!event.repeat) send()
           }
         }}/>
       {voiceBusy && <div className="composer-notice composer-voice" role="status">
@@ -208,12 +258,14 @@ export default function EmployeeComposer(props: Props) {
           <span>{modelName}</span><ChevronUp size={13}/>
         </button>
         <button type="button" className={'composer-control composer-icon' + (voice.state === 'recording' ? ' composer-danger' : '')}
-          disabled={props.disabled || props.sending || voice.state === 'requesting' || voice.state === 'transcribing'}
+          disabled={props.disabled || voice.state === 'requesting' || voice.state === 'transcribing'}
           aria-label={voiceLabel} title={voice.state === 'idle' ? t('composer.voiceHint') : voiceLabel} onClick={() => void voice.toggle()}>
           {voice.state === 'transcribing' || voice.state === 'requesting' ? <LoaderCircle className="animate-spin" size={16}/> : voice.state === 'recording' ? <Square size={14} fill="currentColor"/> : <Mic size={17}/>}
         </button>
-        {props.sending ? <button type="button" className="composer-send" title={t('停止')} aria-label={t('停止')} disabled={!props.onStop} onClick={props.onStop}><Square size={13} fill="currentColor"/></button>
-          : <button type="button" className="composer-send" title={t('发送')} aria-label={t('发送')} disabled={!canSend} onClick={send}><ArrowUp size={18} strokeWidth={2.5}/></button>}
+        {showStop && <button type="button" className={hasDraft ? 'composer-control composer-icon' : 'composer-send'} title={t('停止')} aria-label={t('停止')} onClick={props.onStop}><Square size={13} fill="currentColor"/></button>}
+        {(!showStop || hasDraft) && <button type="button" className="composer-send" title={sendLabel} aria-label={sendLabel} disabled={!canSend} onClick={send}>
+          {props.sending ? <ListPlus size={18}/> : <ArrowUp size={18} strokeWidth={2.5}/>}
+        </button>}
 
         {panel && <div className={'composer-popup composer-popup-' + panel} id={popupId} ref={popup} role="dialog" aria-label={t(panel === 'add' ? 'composer.add' : panel === 'access' ? 'composer.access' : 'employee.model')} onKeyDown={onPanelKey}>
           {panel === 'add' && <>
@@ -230,9 +282,9 @@ export default function EmployeeComposer(props: Props) {
                 : resource.loadError ? <p className="composer-notice">{t(isCapability ? 'composer.capabilityLoadFailed' : 'composer.skillLoadFailed')} <button type="button" onClick={() => void resource.loadCatalog()}>{t('composer.retry')}</button></p>
                 : !shownResources.length ? <p className="composer-notice">{t(isCapability ? (search ? 'composer.noCapabilityMatches' : 'composer.noCapability') : (search ? 'composer.noSkillMatches' : 'composer.noSkill'))}</p>
                 : shownResources.map(item => {
-                  const selected = resource.selected.includes(item.name)
+                  const selected = selectedResources.includes(item.name)
                   return <button type="button" className="composer-option" key={item.name} aria-pressed={selected} disabled={resourceBusy || props.settingsDisabled}
-                    onClick={() => { closePanel(true); void resource.change(selected ? 'detach' : 'attach',item.name) }}>
+                    onClick={() => { closePanel(true); changeResource(category, item.name, !selected) }}>
                     <ResourceIcon size={15} aria-hidden="true"/>
                     <span className="composer-expert-info"><strong>{item.title || item.name}</strong>{item.description && <small>{item.description}</small>}</span>
                     {selected && <Check size={15}/>}
@@ -240,9 +292,9 @@ export default function EmployeeComposer(props: Props) {
                 })
               ) : experts.loading && !experts.catalog.length ? <p className="composer-notice" role="status">{t('settings.loading')}</p>
                 : !filtered.length ? <p className="composer-notice">{experts.error ? <button type="button" onClick={() => void experts.loadCatalog()}>{t('composer.retry')}</button> : t('composer.noExpert')}</p> : filtered.map(expert => {
-                  const selected = experts.active.some(item => item.slug === expert.slug)
-                  return <button type="button" key={expert.slug} className="composer-option" aria-pressed={selected} disabled={experts.busy || props.settingsDisabled}
-                    onClick={() => { closePanel(true); void (selected ? experts.detach(expert.slug) : experts.attach(expert.slug)) }}>
+                  const selected = selectedExperts.includes(expert.slug)
+                  return <button type="button" key={expert.slug} className="composer-option" aria-pressed={selected} disabled={resourceBusy || props.settingsDisabled}
+                    onClick={() => { closePanel(true); changeResource('experts', expert.slug, !selected) }}>
                     <span className="composer-expert-info"><strong>{expert.name}</strong><small>{expert.description}</small></span>{selected && <Check size={15}/>}
                   </button>
                 })}

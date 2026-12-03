@@ -96,7 +96,7 @@ def capabilities() -> dict:
         "license": "AGPL-3.0",
         "license_url": f"{SOURCE}/blob/{COMMIT}/LICENSE",
         "installation": "director.install",
-        "installation_hint": "准备 Python 3.11–3.13、FFmpeg 和 ffprobe 后安装本地导演引擎。供应商密钥可在运行目录的 .env 中配置。",
+        "installation_hint": "本地剪辑和合成需要 Python 3.11–3.13、FFmpeg 和 ffprobe。账号视频生成可独立使用。",
         "configuration_directory": str(paths[0]) if paths else None,
         "aspects": ["16:9", "9:16", "1:1"],
         "pipeline_count": 12,

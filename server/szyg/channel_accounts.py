@@ -7,6 +7,7 @@ import shutil
 import threading
 import uuid
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from szyg.atomic_file import atomic_read, atomic_write
@@ -34,6 +35,10 @@ PLATFORM_LABELS = {
 }
 
 _lock = threading.RLock()
+
+
+def tencent_profile_key(account_id: str) -> str:
+    return "tencent_channels_" + sha256(account_id.encode()).hexdigest()[:24]
 
 
 def now_iso() -> str:
@@ -188,6 +193,20 @@ def enrich_account(account: dict) -> dict:
         item["status"] = "connected" if session["valid"] and explicit_status != "needs_login" else explicit_status or "needs_login"
     if not session["valid"] and item["status"] == "connected" and item["platform"] not in {"tencent", "weibo"}:
         item["status"] = "needs_login"
+    if item["platform"] == "tencent":
+        profile_key = tencent_profile_key(item["id"])
+        profile_dir = DATA_DIR / "browser_profiles" / profile_key
+        verified = item.get("tencent_verified_profile") == profile_key and bool(item.get("platform_user_id"))
+        if not verified:
+            item.update(status="needs_login", nickname=item.get("label", ""), avatar_url="", profile_url="",
+                        platform_user_id="", followers=0, following=0, works_count=0, likes_count=0, last_login_at="")
+            if explicit_status in {"connected", "manual_ready"} and item.get("sync_status") != "failed":
+                item.update(sync_status="", sync_message="", last_profile_sync_at="")
+        item["session"] = {
+            "kind": "desktop_browser", "has_session": profile_dir.is_dir(),
+            "valid": verified and item["status"] == "connected", "cookie_count": 0,
+            "saved_at": item.get("last_login_at", ""), "cookie_expiry": None, "path": str(profile_dir),
+        }
     item["platform_label"] = PLATFORM_LABELS.get(item["platform"], item["platform"])
     return item
 
@@ -299,6 +318,23 @@ def patch_account(account_id: str, **updates) -> dict:
             _write_accounts(rows)
             return enrich_account(item)
     raise KeyError(account_id)
+
+
+def save_tencent_identity(account_id: str, updates: dict) -> dict:
+    with _lock:
+        current = get_account(account_id)
+        if current is None:
+            raise KeyError(account_id)
+        if current.get("platform_user_id") not in ("", None, updates["platform_user_id"]):
+            return patch_account(account_id, status="needs_login", sync_status="failed",
+                                 sync_message="当前登录的视频号与已绑定的视频号不一致，请在此窗口切换回原账号")
+        for other in _read_accounts():
+            if (other.get("id") != account_id and other.get("platform") == "tencent"
+                    and other.get("tencent_verified_profile") == tencent_profile_key(other["id"])
+                    and other.get("platform_user_id") == updates["platform_user_id"]):
+                return patch_account(account_id, status="needs_login", sync_status="failed",
+                                     sync_message="该视频号已经绑定到另一个渠道账号，请在此窗口切换到正确的视频号")
+        return patch_account(account_id, **updates, tencent_verified_profile=tencent_profile_key(account_id))
 
 
 def mark_account_login(account_id: str, success: bool, message: str = "") -> dict:

@@ -388,3 +388,26 @@ html.theme-light .shadow-card-lift { box-shadow: 0 8px 24px hsl(var(--foreground
 .employee-input::placeholder { color: hsl(var(--muted-foreground)); }
 .employee-select { max-width: 100%; appearance: none; padding: 5px 26px 5px 9px; font-size: 12px; }
 .employee-input:focus-visible, .employee-select:focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 1px; }
+
+.employee-markdown > :first-child { margin-block-start: 0; }
+.employee-markdown > :last-child { margin-block-end: 0; }
+.employee-markdown :where(p, ul, ol, pre, blockquote, hr, .employee-markdown-table) { margin-block: .65em; }
+.employee-markdown :where(h1, h2, h3, h4, h5, h6) { margin-block: 1em .35em; font-weight: 650; line-height: 1.4; }
+.employee-markdown h1 { font-size: 1.22em; }
+.employee-markdown h2 { font-size: 1.13em; }
+.employee-markdown h3 { font-size: 1.05em; }
+.employee-markdown :where(ul, ol) { padding-inline-start: 1.45em; }
+.employee-markdown ul { list-style-type: disc; }
+.employee-markdown ol { list-style-type: decimal; }
+.employee-markdown li + li { margin-top: .2em; }
+.employee-markdown li > p { margin-block: .2em; }
+.employee-markdown blockquote { padding-inline-start: .8em; border-inline-start: 3px solid hsl(var(--border)); color: hsl(var(--muted-foreground)); }
+.employee-markdown code { font-size: .88em; }
+.employee-markdown :not(pre) > code { padding: .15em .32em; border-radius: 4px; background: hsl(var(--muted)); }
+.employee-markdown pre { max-width: 100%; overflow-x: auto; padding: .65em .9em; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted)); white-space: pre; }
+.employee-markdown pre code { overflow-wrap: normal; }
+.employee-markdown-table { overflow-x: auto; }
+.employee-markdown table { width: max-content; min-width: 100%; border-collapse: collapse; font-size: .93em; }
+.employee-markdown :where(th, td) { padding: .35em .65em; border: 1px solid hsl(var(--border)); text-align: start; }
+.employee-markdown th { background: hsl(var(--muted)); font-weight: 650; }
+.employee-markdown hr { border-color: hsl(var(--border)); }

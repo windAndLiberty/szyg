@@ -1,5 +1,6 @@
 """AI 视频生成 API — 火山引擎 Seedance 视频生成。"""
 
+import asyncio
 import base64
 import io
 import json
@@ -9,6 +10,7 @@ import re
 import subprocess
 import tempfile
 import uuid
+from weakref import WeakValueDictionary
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -88,6 +90,19 @@ def _video_generation_config() -> dict[str, Any]:
         return load_config().get("video", {}).get("generation", {}) or {}
     except Exception:
         return {}
+
+
+def _video_task_client(*, managed_only: bool = False):
+    from szyg.cloud_auth import cloud_auth
+    from szyg.integrations.cloud_inference_client import CloudInferenceClient
+
+    cfg = cloud_auth.config
+    if managed_only or cfg["product_id"] == "xiaoyu_public":
+        if not cfg["enabled"]:
+            raise HTTPException(503, "小妤账号的视频服务暂时不可用")
+        return CloudInferenceClient(output_dir=str(get_media_output_dir("video")))
+    from szyg.integrations.volcengine_client import VolcEngineClient
+    return VolcEngineClient(output_dir=str(get_media_output_dir("video")))
 
 
 def _configured_video_defaults() -> dict[str, Any]:
@@ -1381,8 +1396,7 @@ async def create_composition(req: ComposeCreateRequest):
     if reference_assets and not supports_reference_assets:
         unsupported_features.append("visual_reference_input")
     try:
-        from szyg.integrations.volcengine_client import VolcEngineClient
-        client = VolcEngineClient(output_dir=str(get_media_output_dir("video")))
+        client = _video_task_client()
         tasks = []
         for _ in range(req.params.count):
             result = await client.generate_video(
@@ -1442,8 +1456,7 @@ async def create_video(req: CreateRequest):
         raise HTTPException(400, str(exc)) from exc
 
     try:
-        from szyg.integrations.volcengine_client import VolcEngineClient
-        client = VolcEngineClient(output_dir=str(get_media_output_dir("video")))
+        client = _video_task_client()
         reference_assets = []
         for item in references:
             if not hasattr(client, "upload_reference"):
@@ -1504,6 +1517,38 @@ async def create_video(req: CreateRequest):
         raise HTTPException(500, f"视频生成提交失败: {str(e)[:200]}")
 
 
+_video_status_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+async def read_video_output(client, task_id: str, model: str = "") -> dict:
+    # The cloud status call can settle a wallet reservation. Serialize the
+    # conversation, preview card and content page when they poll the same job.
+    lock = _video_status_locks.setdefault(task_id, asyncio.Lock())
+    async with lock:
+        result = await client.get_video_task(task_id=task_id, model=model)
+        await _collect_video_output(client, result, task_id)
+        return result
+
+
+async def _collect_video_output(client, result: dict, task_id: str) -> None:
+    """Resolve a successful provider receipt to a playable desktop media asset."""
+    if result.get("status") == "succeeded" and result.get("video_url"):
+        safe_task_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in task_id)
+        output_name = f"ai_video_{safe_task_id}.mp4"
+        cached_path = get_media_output_dir("video") / output_name
+        if cached_path.exists() and cached_path.stat().st_size > 0:
+            local_path = str(cached_path)
+        else:
+            local_path = await client.download_video(
+                result["video_url"],
+                output_name=output_name,
+            )
+        result["local_path"] = local_path
+        result["video_url"] = media_url_for_path(local_path)
+        result["download_url"] = media_url_for_path(local_path)
+        result["material"] = _register_generated_video_material(local_path, task_id)
+
+
 @router.get("/task/{task_id}")
 async def video_task_status(task_id: str, model: str = DEFAULT_VIDEO_MODEL):
     """查询 AI 视频生成任务状态。
@@ -1511,29 +1556,13 @@ async def video_task_status(task_id: str, model: str = DEFAULT_VIDEO_MODEL):
     任务完成时自动下载视频到本地，返回可访问的视频 URL。
     """
     try:
-        from szyg.integrations.volcengine_client import VolcEngineClient
-        client = VolcEngineClient(output_dir=str(get_media_output_dir("video")))
-        result = await client.get_video_task(task_id=task_id, model=model)
-
-        # 如果已完成且有视频URL，下载到本地
-        if result.get("status") == "succeeded" and result.get("video_url"):
-            safe_task_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in task_id)
-            output_name = f"ai_video_{safe_task_id}.mp4"
-            cached_path = get_media_output_dir("video") / output_name
-            if cached_path.exists() and cached_path.stat().st_size > 0:
-                local_path = str(cached_path)
-            else:
-                local_path = await client.download_video(
-                    result["video_url"],
-                    output_name=output_name,
-                )
-            result["local_path"] = local_path
-            result["video_url"] = media_url_for_path(local_path)
-            result["download_url"] = media_url_for_path(local_path)
-            result["material"] = _register_generated_video_material(local_path, task_id)
+        client = _video_task_client()
+        result = await read_video_output(client, task_id, model)
 
         await client.close()
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"查询视频任务失败: {str(e)[:200]}")
 

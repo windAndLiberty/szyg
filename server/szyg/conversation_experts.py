@@ -109,44 +109,50 @@ def _match(message: str, catalog: dict, excluded: list[str]) -> str | None:
     return top[0] if len(top) == 1 else None
 
 
-def selection(agent_id: str, key: str, catalog: dict, *, action: str = "get", value: str = "") -> dict:
+def selection(agent_id: str, key: str, catalog: dict, *, action: str = "get", value: str = "",
+              choices: dict[str, bool] | None = None) -> dict:
     match = _SESSION.fullmatch(key)
     if not match or match[1] != agent_id:
         raise ValueError("该对话不属于当前员工")
-    if action in {"attach", "detach"} and value not in catalog:
-        raise KeyError(value)
+    changes = {value: action == "attach"} if action in {"attach", "detach"} else (choices or {})
+    for slug in changes:
+        if slug not in catalog:
+            raise KeyError(slug)
 
-    def update(state):
-        manual = state.setdefault("manual", [])
-        excluded = state.setdefault("excluded", [])
+    def update(previous):
+        state = {**previous, "manual": list(previous.get("manual", [])), "excluded": list(previous.get("excluded", []))}
+        manual, excluded = state["manual"], state["excluded"]
+        # Apply removals first so replacing a full selection is one operation.
+        for slug, attach in sorted(changes.items(), key=lambda item: item[1]):
+            if attach:
+                if slug not in manual:
+                    if len(manual) >= MAX_MANUAL:
+                        raise ValueError("每个对话最多可同时加载三位专家")
+                    manual.append(slug)
+                if slug in excluded:
+                    excluded.remove(slug)
+                state.pop("auto", None)
+            else:
+                if slug in manual:
+                    manual.remove(slug)
+                if state.get("auto") == slug:
+                    state.pop("auto", None)
+                if slug not in excluded:
+                    excluded.append(slug)
         if action == "resolve" and not manual:
             candidate = _match(value[:8192], catalog, excluded)
             if candidate:
                 state["auto"] = candidate
             elif state.get("auto") and not _FOLLOW_UP.search(value):
                 state.pop("auto")
-        if action == "attach":
-            if value not in manual:
-                if len(manual) >= MAX_MANUAL:
-                    raise ValueError("每个对话最多可同时加载三位专家")
-                manual.append(value)
-            if value in excluded:
-                excluded.remove(value)
-            state.pop("auto", None)
-        if action == "detach":
-            if value in manual:
-                manual.remove(value)
-            if state.get("auto") == value:
-                state.pop("auto", None)
-            if value not in excluded:
-                excluded.append(value)
         if manual or state.get("auto"):
             state["previously_active"] = True
         return state
 
     if match[2]:
         with _private_lock:
-            state = update(_private_sessions.setdefault(key, {}))
+            state = update(_private_sessions.get(key, {}))
+            _private_sessions[key] = state
             return {**state, "manual": list(state["manual"]), "excluded": list(state["excluded"])}
     with closing(sqlite3.connect(DATABASE)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS expert_selection (session_key TEXT PRIMARY KEY, preferences TEXT NOT NULL)")

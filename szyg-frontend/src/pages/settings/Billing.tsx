@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
   Activity,
@@ -75,24 +75,10 @@ export default function Billing() {
   const config = useAsync<CloudPaymentConfig>(fetchCloudPaymentConfig)
   const paymentConfig = config.data
   const [paymentOrder, setPaymentOrder] = useState<CloudPaymentOrder | null>(null)
-  const [amount, setAmount] = useState(1)
+  const [amountInput, setAmountInput] = useState('1')
+  const amount = amountInput === '' ? Number.NaN : Number(amountInput)
   const [paying, setPaying] = useState(false)
   const [paymentError, setPaymentError] = useState('')
-  const previousBalanceRef = useRef<number | null>(null)
-  const runtimeRecoveryRef = useRef(false)
-
-  const recoverManagedRuntime = useCallback(() => {
-    const runtime = window.electronAPI?.openClaw?.runtime
-    if (!runtime || runtimeRecoveryRef.current) return
-    runtimeRecoveryRef.current = true
-    void runtime.restart().catch(() => {
-      // The employee workspace already exposes runtime recovery state. Billing
-      // must stay successful even if the local kernel needs a manual retry.
-    }).finally(() => {
-      runtimeRecoveryRef.current = false
-    })
-  }, [])
-
   useEffect(() => {
     const refreshOnFocus = () => reload()
     window.addEventListener('focus', refreshOnFocus)
@@ -100,32 +86,23 @@ export default function Billing() {
   }, [reload])
 
   useEffect(() => {
-    if (!data) return
-    const previous = previousBalanceRef.current
-    previousBalanceRef.current = data.balance_credits
-    if (previous !== null && data.balance_credits > previous) recoverManagedRuntime()
-  }, [data, recoverManagedRuntime])
-
-  useEffect(() => {
     if (!paymentOrder || paymentOrder.status !== 'pending') return
     const timer = window.setInterval(async () => {
       try {
         const current = await fetchCloudPaymentOrder(paymentOrder.id)
         setPaymentOrder(current)
-        if (current.status === 'paid') {
-          reload()
-          // OpenClaw temporarily disables a provider after a 429 billing
-          // response. A confirmed top-up is the authoritative signal to clear
-          // that local circuit breaker immediately instead of making the user
-          // wait for its backoff window.
-          recoverManagedRuntime()
-        }
+        if (current.status === 'paid') reload()
       } catch {
         // A temporary polling failure must not replace the payment page.
       }
     }, 3000)
     return () => window.clearInterval(timer)
-  }, [paymentOrder?.id, paymentOrder?.status, recoverManagedRuntime, reload])
+  }, [paymentOrder?.id, paymentOrder?.status, reload])
+
+  function changeAmount(value: string) {
+    setAmountInput(value)
+    setPaymentError('')
+  }
 
   const startAlipay = async () => {
     if (!paymentConfig || !Number.isFinite(amount)
@@ -200,7 +177,7 @@ export default function Billing() {
                   <button
                     key={value}
                     type="button"
-                    onClick={() => setAmount(value)}
+                    onClick={() => changeAmount(String(value))}
                     className={`rounded-md border px-3 py-1.5 text-sm ${amount === value ? 'border-[#1677FF] bg-[#1677FF]/15 text-foreground' : 'border-border text-muted-foreground'}`}
                   >
                     ¥{value}
@@ -210,11 +187,17 @@ export default function Billing() {
                   ¥
                   <input
                     type="number"
-                    min={paymentConfig.minimum_amount_cny}
+                    inputMode="decimal"
+                    // Chromium's native stepper moves by one yuan with step="any".
+                    // Start an empty or whole-yuan entry at the first supported whole yuan.
+                    min={amountInput === '' || Number.isInteger(amount)
+                      ? Math.min(paymentConfig.maximum_amount_cny, Math.max(1, Math.ceil(paymentConfig.minimum_amount_cny)))
+                      : paymentConfig.minimum_amount_cny}
                     max={paymentConfig.maximum_amount_cny}
-                    step="0.01"
-                    value={Number.isFinite(amount) ? amount : ''}
-                    onChange={(event) => setAmount(event.target.value === '' ? Number.NaN : Number(event.target.value))}
+                    step="any"
+                    value={amountInput}
+                    onFocus={(event) => event.currentTarget.select()}
+                    onChange={(event) => changeAmount(event.target.value)}
                     aria-label={t("自定义充值金额")}
                     className="ml-1 w-24 bg-transparent text-foreground outline-none"
                   />

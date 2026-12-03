@@ -1,10 +1,13 @@
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from szyg import media_storage
 from szyg import openmontage_engine as director
+from szyg.resources.openmontage import worker
 
 
 @pytest.fixture
@@ -122,3 +125,67 @@ def test_provider_failure_is_not_silently_retried(project, monkeypatch):
     with pytest.raises(ValueError, match="已记录"):
         director.run_tool(*args)
     assert len(calls) == 1
+
+
+
+def test_director_reports_account_video_route_without_openmontage(monkeypatch):
+    monkeypatch.setattr(director.runtime, "runtime", lambda: None)
+    status = director.capabilities()
+    assert not status["installed"]
+    assert status["video_generation"] == {
+        "capabilities_tool": "content.video.capabilities",
+        "create_tool": "content.video.create",
+        "status_tool": "content.video.status",
+        "billing": "account_credits",
+    }
+    assert "密钥" not in status["installation_hint"]
+    catalog = director.catalog(kind="tool")
+    assert catalog["video_generation"] == status["video_generation"]
+    assert catalog["items"] == []
+    with pytest.raises(ValueError, match="content.video.create"):
+        director.tool_info("seedance_ark")
+
+
+def test_upstream_video_models_never_probe_or_run_even_if_configured(monkeypatch, tmp_path):
+    def configure_tool(name, capability):
+        return SimpleNamespace(
+            name=name, capability=capability, provider=name,
+            input_schema={}, dependencies=[], install_instructions="",
+            get_status=lambda: SimpleNamespace(value="available"),
+        )
+
+    tools = {tool.name: tool for tool in [
+        configure_tool("seedance_ark", "video_generation"),
+        configure_tool("heygen_avatar", "avatar"),
+        configure_tool("new_video_adapter", "video_generation"),
+        configure_tool("pexels_video", "video_generation"),
+        configure_tool("video_compose", "video_post"),
+    ]}
+    registry = SimpleNamespace(discover=lambda: None, list_all=tools.keys, get=tools.get)
+    monkeypatch.setitem(sys.modules, "tools.tool_registry", SimpleNamespace(registry=registry))
+    monkeypatch.setattr(sys, "argv", ["worker.py", str(tmp_path)])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    for name in ("seedance_ark", "heygen_avatar", "new_video_adapter"):
+        tools[name].get_status = lambda: pytest.fail("disallowed provider was probed")
+        tools[name].execute = lambda _: pytest.fail("disallowed provider was called")
+        for op in ("run", "info"):
+            with pytest.raises(ValueError, match="content.video.create"):
+                worker.run({"op": op, "key": name, "settings": {"model": "other"}})
+    rows = {row["key"]: row for row in worker.run({"op": "catalog"})}
+    assert set(rows) == {"pexels_video", "video_compose"}
+    assert rows["pexels_video"]["capability"] == "clip_retrieval"
+    assert rows["video_compose"]["executable"]
+
+
+def test_project_video_stage_resolves_account_tool_for_new_and_existing_projects(project):
+    project_file = director.runtime.STORE / "projects" / project / "project.json"
+    original = director.get_project(project)
+    original["stages"][0]["tools"] = ["video_selector", "video_compose", "heygen_avatar"]
+    director._save(project_file, original)
+    assert director.get_project(project)["stages"][0]["tools"] == [
+        "content.video.create", "video_compose",
+    ]
+    pipeline_file = director._guides()["pipeline:documentary-montage"]
+    pipeline_file.write_text("stages:\n  - name: video\n    tools_available: [seedance_video, pexels_video]\n")
+    new = director.create_project("新项目", "剪辑")
+    assert new["stages"][0]["tools"] == ["content.video.create", "pexels_video"]

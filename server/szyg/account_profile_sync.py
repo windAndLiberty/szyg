@@ -10,13 +10,15 @@ from datetime import datetime, timedelta
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
-from szyg.channel_accounts import get_account, patch_account, safe_token
+from szyg.channel_accounts import get_account, patch_account, safe_token, save_tencent_identity
 from szyg.data_path import DATA_DIR
 from szyg.integrations.desktop_browser_session import get_desktop_browser_session
+from szyg.platforms.tencent_channels_desktop import TENCENT_CHANNELS_HOME_URL, get_tencent_channels_desktop_assistant
 from szyg.platforms.weibo_desktop import WEIBO_HOME_URL, weibo_profile_key
 
 
@@ -788,7 +790,7 @@ def _extract_tencent_nickname(lines: list[str]) -> str:
         "申请认证",
     }
     for index, line in enumerate(lines):
-        if line.startswith("视频号ID"):
+        if re.match(r"视频号\s*ID", line, re.IGNORECASE):
             for candidate in reversed(lines[max(0, index - 5):index]):
                 if candidate and candidate not in control_words and not candidate.isdigit():
                     return candidate
@@ -797,88 +799,73 @@ def _extract_tencent_nickname(lines: list[str]) -> str:
 
 def _extract_tencent_video_id(lines: list[str]) -> str:
     for index, line in enumerate(lines):
-        match = re.search(r"视频号ID[:：]?\s*([\w.-]+)", line)
+        match = re.fullmatch(r"视频号\s*ID\s*[:：]?\s*([\w.@-]+)?", line, re.IGNORECASE)
         if match:
-            return match.group(1)
-        if line in {"视频号ID:", "视频号ID：", "视频号ID"} and index + 1 < len(lines):
-            return lines[index + 1].strip()
+            candidate = match.group(1) or (lines[index + 1].strip() if index + 1 < len(lines) else "")
+            if re.fullmatch(r"[\w.@-]{2,128}", candidate) and candidate not in {"复制", "编辑", "修改"}:
+                return candidate
     return ""
 
 
+async def read_tencent_dashboard(page) -> tuple[str, str]:
+    await page.goto(TENCENT_CHANNELS_HOME_URL, wait_until="domcontentloaded", timeout=20000)
+    try:
+        await page.wait_for_function(
+            r"""() => /\/login(?:\.html)?(?:[/?#]|$)/i.test(location.pathname)
+                || /视频号\s*ID\s*[:：]?\s*[\w.@-]{2,}|扫码登录/i.test(document.body?.innerText || '')""",
+            timeout=12000,
+        )
+    except PlaywrightTimeoutError:
+        pass
+    text = await page.locator("body").inner_text(timeout=5000)
+    destination = urlsplit(page.url)
+    if destination.netloc != urlsplit(TENCENT_CHANNELS_HOME_URL).netloc or "login" in destination.path.lower() or "扫码登录" in text:
+        return "", ""
+    return _extract_tencent_video_id(_text_lines(text)), text
+
+
 async def _sync_tencent_channels(account: dict) -> dict[str, Any]:
-    session = get_desktop_browser_session().launch(
-        "https://channels.weixin.qq.com/platform",
-        profile_key="tencent_channels_edge",
-        no_proxy=True,
+    session = await asyncio.to_thread(
+        get_tencent_channels_desktop_assistant().launch_account, account, TENCENT_CHANNELS_HOME_URL,
+        open_window=False,
     )
+    failure = {"sync_status": "failed", "last_profile_sync_at": _now_iso()}
     if not session.ok:
-        return {
-            "sync_status": "failed",
-            "sync_message": session.error or session.message or "视频号助手打开失败",
-            "last_profile_sync_at": _now_iso(),
-        }
-    if not session.cdp_available:
-        return {
-            "status": "connected",
-            "sync_status": "failed",
-            "sync_message": "真实浏览器已打开，但资料同步端口不可用",
-            "last_profile_sync_at": _now_iso(),
-        }
+        return {**failure, "sync_message": session.message or "视频号助手打开失败"}
 
     async with async_playwright() as p:
-        browser = await p.chromium.connect_over_cdp(session.cdp_url)
-        context = browser.contexts[0] if browser.contexts else await browser.new_context()
-        pages = [page for page in context.pages if "channels.weixin.qq.com" in page.url]
-        page = pages[0] if pages else await context.new_page()
-        await page.goto("https://channels.weixin.qq.com/platform", wait_until="domcontentloaded", timeout=60000)
-        await page.wait_for_timeout(4500)
+        browser = await p.chromium.connect_over_cdp(session.cdp_url, timeout=8000)
+        page = await browser.contexts[0].new_page()
+        try:
+            platform_user_id, text = await read_tencent_dashboard(page)
+            if not platform_user_id:
+                message = ("请先在此账号的助手窗口完成扫码并选定视频号，再刷新资料"
+                           if not text else "已打开视频号助手，但未读到视频号 ID，请确认账号已选定后重试")
+                return {**failure, "status": "needs_login", "sync_message": message}
+            nickname = _extract_tencent_nickname(_text_lines(text))
+            avatar_url = await _first_attr(page, [
+                'img.avatar[src*="qlogo.cn"]',
+                'img[alt*="视频号头像"]',
+                'img[src*="qlogo.cn/finderhead"]',
+            ], "src")
 
-        text = await page.evaluate(
-            """() => Array.from(document.querySelectorAll('body')).map((body) => body.innerText || '').join('\\n')"""
-        )
-        if "login" in page.url.lower() or "扫码登录" in text or "登录" == text.strip():
             return {
-                "status": "needs_login",
-                "sync_status": "failed",
-                "sync_message": "视频号登录态已失效，请重新打开助手登录",
-                "last_profile_sync_at": _now_iso(),
-            }
-
-        lines = _text_lines(text)
-        nickname = _extract_tencent_nickname(lines)
-        platform_user_id = _extract_tencent_video_id(lines)
-        avatar_url = await _first_attr(page, [
-            'img.avatar[src*="wx.qlogo.cn"]',
-            'img[alt*="视频号头像"]',
-            'img[src*="wx.qlogo.cn/finderhead"]',
-            '[class*="avatar"] img',
-        ], "src")
-        followers = _extract_metric_from_text(text, ["关注者", "粉丝"])
-        works_count = _extract_metric_from_text(text, ["视频", "作品", "图文"])
-        likes_count = _extract_metric_from_text(text, ["获赞", "点赞"])
-
-        if not nickname and not any([followers, works_count, likes_count]):
-            return {
+                "nickname": nickname or account.get("nickname") or account.get("label"),
+                "avatar_url": avatar_url,
+                "platform_user_id": platform_user_id,
+                "profile_url": _public_url("tencent", platform_user_id, page.url),
+                "followers": _extract_metric_from_text(text, ["关注者", "粉丝"]),
+                "following": 0,
+                "works_count": _extract_metric_from_text(text, ["视频", "作品", "图文"]),
+                "likes_count": _extract_metric_from_text(text, ["获赞", "点赞"]),
                 "status": "connected",
-                "sync_status": "failed",
-                "sync_message": "视频号助手已打开，但未识别到账号资料",
+                "sync_status": "success",
+                "sync_message": "视频号资料已同步",
                 "last_profile_sync_at": _now_iso(),
+                "last_login_at": account.get("last_login_at") or _now_iso(),
             }
-
-        return {
-            "nickname": nickname or account.get("nickname") or account.get("label"),
-            "avatar_url": avatar_url,
-            "platform_user_id": platform_user_id,
-            "profile_url": _public_url("tencent", platform_user_id, page.url),
-            "followers": followers,
-            "following": 0,
-            "works_count": works_count,
-            "likes_count": likes_count,
-            "status": "connected",
-            "sync_status": "success",
-            "sync_message": "视频号资料已同步",
-            "last_profile_sync_at": _now_iso(),
-        }
+        finally:
+            await page.close()
 
 
 def _sync_bilibili(account: dict) -> dict[str, Any]:
@@ -966,7 +953,10 @@ async def sync_account_profile(account_id: str, force: bool = True) -> dict:
         }
 
     cleaned = {key: value for key, value in updates.items() if value not in (None, "")}
-    updated = patch_account(account_id, **cleaned)
+    if account.get("platform") == "tencent" and cleaned.get("sync_status") == "success":
+        updated = save_tencent_identity(account_id, cleaned)
+    else:
+        updated = patch_account(account_id, **cleaned)
     if updated.get("sync_status") == "success":
         from szyg.account_metrics import record_account_metrics
 

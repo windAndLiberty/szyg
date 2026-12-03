@@ -74,6 +74,10 @@ export function getErrorMessage(err: unknown, fallback = '请求失败'): string
   return toUserFacingMessage(any?.message, fallback)
 }
 
+export class ApiHttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
 async function request<T>(method: string, url: string, body?: unknown, _retry = false): Promise<T> {
   const headers: Record<string, string> = {}
   if (body !== undefined) headers['Content-Type'] = 'application/json'
@@ -104,12 +108,8 @@ async function request<T>(method: string, url: string, body?: unknown, _retry = 
     } else if (res.status === 403 && isCloudAuthExpiredMessage(rawDetailString)) {
       dispatchCloudAuthExpired(toUserFacingMessage(rawDetailString, rawDetailString))
     }
-    if (detail && typeof detail === 'object' && 'message' in detail) {
-      console.error(`[API] ${method} ${url}:`, rawDetailString)
-      throw new Error(toUserFacingMessage(rawDetailString))
-    }
     console.error(`[API] ${method} ${url}:`, rawDetailString)
-    throw new Error(toUserFacingMessage(rawDetailString))
+    throw new ApiHttpError(res.status, toUserFacingMessage(rawDetailString))
   }
   if (res.status === 204) return undefined as T
   const text = await res.text()

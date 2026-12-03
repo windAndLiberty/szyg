@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import urllib.parse
 import urllib.request
 
@@ -139,22 +140,17 @@ async def api_login_platform_account(account_id: str, timeout: int = Query(900),
     if not account:
         raise HTTPException(404, "账号不存在")
     if account.get("platform") == "tencent":
-        launch = get_tencent_channels_desktop_assistant().open_login()
+        launch = await asyncio.to_thread(get_tencent_channels_desktop_assistant().open_login, account)
         if not launch.get("ok"):
             raise HTTPException(500, launch.get("error") or launch.get("message") or "打开视频号助手失败")
-        message = "已用真实桌面浏览器打开视频号助手，请完成登录；视频号将作为桌面辅助渠道使用。"
+        message = "已打开此账号的独立视频号助手。扫码并选定视频号后，请回到小妤点击「刷新资料」。"
         updated = patch_account(
             account_id,
-            status="connected",
             desktop_assist=True,
             login_url=TENCENT_CHANNELS_LOGIN_URL,
             publish_url=TENCENT_CHANNELS_PUBLISH_URL,
             last_message=message,
         )
-        try:
-            updated = await sync_account_profile(account_id, force=True)
-        except Exception:
-            pass
         return {
             "ok": True,
             "account": updated,
@@ -253,11 +249,13 @@ async def api_open_platform_account_publish(account_id: str, body: OpenPublishRe
             auto_publish=payload.auto_publish,
         ),
     )
+    if result.get("draft", {}).get("error_code") == "account_unverified":
+        patch_account(account_id, status="needs_login", sync_status="failed", sync_message=result["message"])
+        raise HTTPException(409, result["message"])
     if not result.get("ok"):
-        raise HTTPException(500, result.get("message") or "打开视频号发布页失败")
+        raise HTTPException(result.get("status_code", 503), result.get("message") or "打开视频号发布页失败")
     updated = patch_account(
         account_id,
-        status="connected",
         desktop_assist=True,
         publish_url=result.get("url") or TENCENT_CHANNELS_PUBLISH_URL,
         last_message=result.get("message", ""),

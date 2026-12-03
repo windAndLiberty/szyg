@@ -253,6 +253,36 @@ test('runtime layout accepts a PowerShell UTF-8 BOM manifest', () => {
   }
 })
 
+test('workspace startup upgrades the old default reply guide and preserves custom instructions', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoyu-openclaw-reply-guide-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const manager = new OpenClawRuntimeManager({ dataDir: root })
+  const legacyGuide = fs.readFileSync(path.join(__dirname, 'fixtures', 'legacy-workspace-guide.md'), 'utf8').trimEnd().replace(/\r\n/g, '\n')
+  const guide = fs.readFileSync(path.join(__dirname, '../openclaw/workspace-template/AGENTS.md'), 'utf8').trimEnd().replace(/\r\n/g, '\n')
+  const agents = path.join(path.dirname(manager.workspaceDir), 'agents')
+  const suffix = '\n\n<!-- xiaoyu:employee-profile:start -->\n自定义员工职责\n<!-- xiaoyu:employee-profile:end -->\n'
+  const edit = legacyGuide.replace('缺少多项输入时一次性问全', '沿用我的提问习惯') + suffix
+  const examples = [
+    [manager.workspaceDir, `${legacyGuide}\n`, `${guide}\n`],
+    [path.join(agents, 'xiaoyu-director'), legacyGuide + suffix, guide + suffix],
+    [path.join(agents, 'employee-example'), (legacyGuide + suffix).replace(/\n/g, '\r\n'), (guide + suffix).replace(/\n/g, '\r\n')],
+    [path.join(agents, 'employee-custom'), edit, edit],
+  ]
+  for (const [workspace, previous] of examples) {
+    fs.mkdirSync(workspace, { recursive: true })
+    fs.writeFileSync(path.join(workspace, 'AGENTS.md'), previous, 'utf8')
+  }
+  for (let boot = 0; boot < 2; boot++) {
+    manager.prepareWorkspace()
+    for (const [workspace, , expected] of examples) {
+      assert.equal(fs.readFileSync(path.join(workspace, 'AGENTS.md'), 'utf8'), expected)
+    }
+  }
+  assert.match(guide, /先给结论或已核实的结果/)
+  assert.match(guide, /用户明确要求过程、代码、工程细节或审计时/)
+  assert.doesNotMatch(guide, /任务结束后依次输出/)
+})
+
 test('runtime provisions normal and opt-in reasoning models without persisting its token', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoyu-openclaw-config-'))
   try {
@@ -478,8 +508,19 @@ test('director installation resumes partial creation and preserves a customized 
   let creates = 0
   let disconnect = true
   let instructions
+  let policyDenies = ['browser']
+  let policyWrites = 0
   manager.client = {request:async (method, params) => {
     if (method === 'agents.list') return {defaultId:'main', agents}
+    if (method === 'config.get') return {hash:'latest', config:{agents:{entries:{'xiaoyu-director':{tools:{deny:policyDenies}}}}}}
+    if (method === 'config.patch') {
+      assert.equal(params.baseHash, 'latest')
+      const patch = JSON.parse(params.raw)
+      assert.deepEqual(patch, {agents:{entries:{'xiaoyu-director':{tools:{deny:['browser','video_generate']}}}}})
+      policyDenies = patch.agents.entries['xiaoyu-director'].tools.deny
+      policyWrites++
+      return {ok:true}
+    }
     if (method === 'agents.create') {
       assert.equal(params.name, 'xiaoyu-director')
       creates++
@@ -506,6 +547,10 @@ test('director installation resumes partial creation and preserves a customized 
   assert.deepEqual(first.agents.map(agent=>agent.name), ['小妤', '我的员工', '视频导演'])
   assert.equal(first.agents.find(agent => agent.id === 'xiaoyu-director').avatar, 'director')
   assert.match(instructions, /director\.render/)
+  assert.match(instructions, /content\.video\.capabilities/)
+  assert.match(instructions, /content\.video\.create/)
+  assert.match(instructions, /content\.video\.status/)
+  assert.equal(policyWrites, 1)
   await manager.updateBot({agentId:'xiaoyu-director', name:'导演组', instructions:'先给我分镜清单。', avatar:'robot:2'})
   await manager.archiveBot('xiaoyu-director')
   // Simulate an app upgrade from an earlier built-in director template.
@@ -535,6 +580,7 @@ test('director upgrade changes only the legacy identity and respects subsequent 
   let updates = 0
   manager.client = {request: async (method, params) => {
     if (method === 'agents.list') return {defaultId:'main', agents:[{id:'main'}, agent]}
+    if (method === 'config.get') return {hash:'current', config:{agents:{entries:{[id]:{tools:{deny:['video_generate']}}}}}}
     if (method === 'agents.update') { updates++; agent.name = params.name; return {} }
     if (method === 'agents.files.get') return {file:{content, hash:'current'}}
     if (method === 'agents.files.set') { content = params.content; return {} }
@@ -553,6 +599,7 @@ test('director upgrade changes only the legacy identity and respects subsequent 
   assert.equal(upgraded.avatar, 'director')
   assert.match(content, /Existing workspace notes/)
   assert.match(content, /你是视频导演/)
+  assert.match(content, /content\.video\.capabilities/)
   assert.equal(updates, 1)
   // A user can explicitly select the old name and Xiaoyu avatar again.
   await manager.updateBot({agentId:id, name:'小妤导演', avatar:'xiaoyu'})

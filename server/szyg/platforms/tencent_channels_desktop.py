@@ -14,10 +14,12 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
 
+from szyg.channel_accounts import tencent_profile_key
 from szyg.execution_kernel import get_execution_kernel
 from szyg.integrations.desktop_browser_session import get_desktop_browser_session
 
 TENCENT_CHANNELS_LOGIN_URL = "https://channels.weixin.qq.com/login.html"
+TENCENT_CHANNELS_HOME_URL = "https://channels.weixin.qq.com/platform"
 TENCENT_CHANNELS_VIDEO_PUBLISH_URL = "https://channels.weixin.qq.com/platform/post/create"
 TENCENT_CHANNELS_NOTE_PUBLISH_URL = "https://channels.weixin.qq.com/platform/post/finderNewLifeCreate"
 TENCENT_CHANNELS_MANAGE_URL = "https://channels.weixin.qq.com/platform/post/list"
@@ -44,12 +46,14 @@ class TencentChannelsDesktopAssistant:
 
     platform = "tencent"
 
-    def open_login(self) -> dict[str, Any]:
-        launch = get_desktop_browser_session().launch(
-            TENCENT_CHANNELS_LOGIN_URL,
-            profile_key=TENCENT_CHANNELS_PROFILE_KEY,
-            no_proxy=True,
+    def launch_account(self, account: dict, url: str, *, open_window: bool):
+        return get_desktop_browser_session().launch_isolated(
+            url, profile_key=tencent_profile_key(account["id"]),
+            browser_settings=TENCENT_CHANNELS_PROFILE_KEY, open_window=open_window,
         )
+
+    def open_login(self, account: dict) -> dict[str, Any]:
+        launch = self.launch_account(account, TENCENT_CHANNELS_LOGIN_URL, open_window=True)
         return {
             **launch.to_dict(),
             "login_url": TENCENT_CHANNELS_LOGIN_URL,
@@ -454,7 +458,7 @@ class TencentChannelsDesktopAssistant:
                 },
             }
 
-    async def _fill_publish_draft(self, cdp_url: str, payload: TencentPublishPayload) -> dict[str, Any]:
+    async def _fill_publish_draft(self, cdp_url: str, payload: TencentPublishPayload, expected_id: str) -> dict[str, Any]:
         if not cdp_url:
             return {"success": False, "message": "真实浏览器未启用接管端口", "error_code": "cdp_unavailable"}
         try:
@@ -465,11 +469,20 @@ class TencentChannelsDesktopAssistant:
         browser = None
         try:
             async with async_playwright() as playwright:
-                browser = await playwright.chromium.connect_over_cdp(cdp_url)
-                context = browser.contexts[0] if browser.contexts else await browser.new_context()
-                pages = [page for page in context.pages if "channels.weixin.qq.com" in page.url]
-                page = pages[0] if pages else await context.new_page()
+                from szyg.account_profile_sync import read_tencent_dashboard
+
+                browser = await playwright.chromium.connect_over_cdp(cdp_url, timeout=8000)
+                context = browser.contexts[0]
+                probe = await context.new_page()
+                try:
+                    current_id, _ = await read_tencent_dashboard(probe)
+                finally:
+                    await probe.close()
+                if current_id != expected_id:
+                    return {"success": False, "error_code": "account_unverified",
+                            "message": "未能核对当前视频号，请在对应的账号窗口登录并刷新资料后再发布"}
                 publish_url = self._publish_url(payload.mode)
+                page = await context.new_page()
                 await page.goto(publish_url, wait_until="domcontentloaded", timeout=60000)
                 target = await self._wait_publish_target(page, payload.mode)
 
@@ -540,10 +553,12 @@ class TencentChannelsDesktopAssistant:
 
     async def open_publish(self, account: dict, payload: TencentPublishPayload) -> dict[str, Any]:
         publish_url = self._publish_url(payload.mode)
-        launch = get_desktop_browser_session().launch(
-            publish_url,
-            profile_key=TENCENT_CHANNELS_PROFILE_KEY,
-            no_proxy=True,
+        profile_key = tencent_profile_key(account["id"])
+        expected_id = account.get("platform_user_id", "")
+        if account.get("tencent_verified_profile") != profile_key or not expected_id or account.get("status") != "connected":
+            return {"ok": False, "status_code": 409, "message": "请先在此账号的独立助手窗口扫码登录并刷新资料"}
+        launch = await asyncio.to_thread(
+            self.launch_account, account, TENCENT_CHANNELS_HOME_URL, open_window=False,
         )
         message = "已打开视频号发布页，正在自动填写并发表。" if payload.auto_publish else "已打开视频号发布页，正在填写必要信息。"
         kernel = get_execution_kernel()
@@ -561,7 +576,7 @@ class TencentChannelsDesktopAssistant:
             "manual_handoff": False,
             "auto_publish": payload.auto_publish,
             "desktop_browser": {
-                "profile_key": TENCENT_CHANNELS_PROFILE_KEY,
+                "profile_key": profile_key,
                 "profile_dir": launch.profile_dir,
                 "cdp_url": launch.cdp_url,
                 "cdp_available": launch.cdp_available,
@@ -588,7 +603,7 @@ class TencentChannelsDesktopAssistant:
         draft_result = {"success": False, "message": "未执行自动填草稿"}
         if launch.ok and launch.cdp_available:
             draft_step = kernel.start_step(run["id"], "fill_draft", "填写视频号草稿", "desktop", "fill_draft")
-            draft_result = await self._fill_publish_draft(launch.cdp_url, payload)
+            draft_result = await self._fill_publish_draft(launch.cdp_url, payload, expected_id)
             artifact = draft_result.get("screenshot_path", "")
             if artifact:
                 kernel.add_observation(run["id"], draft_step["id"], "screenshot", "视频号草稿填写后截图", artifact)

@@ -12,7 +12,10 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
+import threading
 import time
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +26,7 @@ from szyg.data_path import DATA_DIR
 
 
 BROWSER_PROFILE_ROOT = DATA_DIR / "browser_profiles"
+_isolated_launch_lock = threading.Lock()
 
 
 @dataclass
@@ -94,7 +98,7 @@ def _edge_candidates() -> list[Path]:
 
 def _chrome_candidates() -> list[Path]:
     candidates = []
-    for command in ("chrome", "chrome.exe"):
+    for command in ("google-chrome", "google-chrome-stable", "chrome", "chrome.exe", "chromium", "chromium-browser"):
         found = shutil.which(command)
         if found:
             candidates.append(Path(found))
@@ -146,6 +150,24 @@ def _wait_for_cdp(port: int, timeout_seconds: float = 2.5) -> bool:
     return _is_port_open(port)
 
 
+def _read_profile_debugger(profile: Path) -> tuple[int, str] | None:
+    try:
+        port, socket_path = (profile / "DevToolsActivePort").read_text(encoding="utf-8").splitlines()[:2]
+        port = int(port)
+        if not 0 < port < 65536 or not socket_path.startswith("/devtools/browser/"):
+            return None
+        base = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(base + "/json/version", timeout=0.5) as response:
+            websocket = urllib.parse.urlparse(json.load(response)["webSocketDebuggerUrl"])
+        if (websocket.scheme == "ws" and websocket.path == socket_path
+                and websocket.hostname == "127.0.0.1" and websocket.port == port):
+            return port, websocket.geturl()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
 def _fallback_open_default_browser(url: str) -> None:
     if os.name == "nt":
         os.startfile(url)  # type: ignore[attr-defined]
@@ -157,6 +179,47 @@ def _fallback_open_default_browser(url: str) -> None:
 
 class DesktopBrowserSession:
     """Launch and reuse real desktop browser profiles for assisted workflows."""
+
+    def launch_isolated(self, url: str, *, profile_key: str, browser_settings: str, open_window: bool) -> DesktopBrowserLaunch:
+        cfg = _desktop_browser_config()
+        settings = _profile_config(browser_settings)
+        preferred = str(settings.get("browser") or cfg.get("browser") or "msedge")
+        name, executable = _find_browser_executable(preferred, str(settings.get("executable_path") or cfg.get("executable_path") or ""))
+        if not executable:
+            name, executable = _find_browser_executable("chrome")
+        profile = BROWSER_PROFILE_ROOT / profile_key
+        result = DesktopBrowserLaunch(False, url, name, executable, str(profile), 0, "", True,
+                                      "未找到可用于独立登录的 Chrome 或 Edge")
+        if not executable:
+            return result
+        with _isolated_launch_lock:
+            try:
+                profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+                endpoint = _read_profile_debugger(profile)
+                process = None
+                if open_window or not endpoint:
+                    display_flags = ["--ozone-platform=x11"] if sys.platform.startswith("linux") and os.environ.get("DISPLAY") else []
+                    process = subprocess.Popen([
+                        executable, f"--user-data-dir={profile}", "--remote-debugging-port=0",
+                        "--remote-debugging-address=127.0.0.1", "--no-proxy-server",
+                        "--no-first-run", "--no-default-browser-check", *display_flags, "--new-window", url,
+                    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    result.process_id = process.pid
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    endpoint = _read_profile_debugger(profile)
+                    if endpoint:
+                        result.ok = result.cdp_available = True
+                        result.remote_debugging_port, result.cdp_url = endpoint
+                        result.message = "已打开此账号的独立浏览器档案"
+                        return result
+                    if process is not None and process.poll() not in (None, 0):
+                        break
+                    time.sleep(0.15)
+                result.message = "无法连接到此账号的独立浏览器，请关闭此账号的浏览器窗口后重试"
+            except OSError:
+                result.message = "无法打开此账号的独立浏览器档案"
+        return result
 
     def launch(
         self,

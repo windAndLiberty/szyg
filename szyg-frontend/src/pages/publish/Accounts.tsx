@@ -1126,7 +1126,8 @@ export default function Accounts() {
                             {loggingInAccount === account.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <QrCode className="h-4 w-4" />}
                             {account.platform === 'tencent' ? t("打开助手") : online ? t("重新登录") : t("登录")}
                           </Button>
-                          <Button size="sm" variant="outline" onClick={() => handleSyncProfile(account.id)} disabled={!online || syncingAccount === account.id}>
+                          <Button size="sm" variant="outline" onClick={() => handleSyncProfile(account.id)}
+                            disabled={(!online && account.platform !== 'tencent') || syncingAccount === account.id || loggingInAccount === account.id}>
                             {syncingAccount === account.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
 
                             {t("刷新资料")}

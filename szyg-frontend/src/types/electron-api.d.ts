@@ -26,7 +26,7 @@ interface OpenClawAPI {
   sessions: {
     list: (params?: OpenClawParams) => Promise<OpenClawResult>
     create: (params?: OpenClawParams) => Promise<OpenClawResult>
-    directorRenders: (params: OpenClawParams) => Promise<{jobs: string[]}>
+    directorRenders: (params: OpenClawParams) => Promise<{jobs: string[]; outputs?: Array<{kind: 'generation' | 'render'; id: string}>}>
     history: (params: OpenClawParams) => Promise<OpenClawResult>
     configure: (params: OpenClawParams) => Promise<OpenClawResult>
   }

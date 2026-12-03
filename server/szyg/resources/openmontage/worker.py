@@ -22,8 +22,6 @@ LOCAL = {
     "video_analyzer": "source analysis_depth max_keyframes",
     "export_bundle": "video_path title description platform subtitles_path thumbnail_path",
     "green_screen_processor": "input_path method fps max_frames",
-    "talking_head": "image_path audio_path",
-    "lip_sync": "video_path audio_path",
     "subtitle_gen": "segments format max_chars_per_line max_words_per_cue",
     "remotion_caption_burn": "input_path srt_path words_per_page font_size force_ffmpeg",
     "character_spec_generator": "characters brief style",
@@ -45,19 +43,33 @@ LOCAL = {
     "bgm_montage_lite": "audio_path video_paths aspect_ratio",
     "direct_clip_search": "queries sources clips_per_query extract_thumbnails",
 }
+# The legacy keys also appear in saved project stages which can be opened without the engine.
+VIDEO_MODEL_KEYS = frozenset(
+    """
+atlas_video cogvideo_video comfyui_video flux3_video gemini_omni_fal gemini_omni_video grok_video
+h3_max_video heygen_avatar heygen_video higgsfield_video hunyuan_cloud_video hunyuan_video
+jimeng_video kling_avatar kling_lip_sync kling_o3_fal_video kling_official_video kling_video
+lip_sync ltx_api_video ltx_video_local ltx_video_modal minimax_fal_video minimax_video pika_video
+runway_video seedance_ark seedance_replicate seedance_replicate_video seedance_video sora_video talking_head veo_video
+video_selector vidu_video wan_atlas_video wan_fal_video wan_replicate_video wan_video
+""".split()
+)
+
+STOCK_VIDEO = {"pexels_video", "pixabay_video"}
+MANAGED_VIDEO_HINT = "AI 视频请通过 content.video.capabilities 查询账号能力，使用 content.video.create 生成、content.video.status 查询任务，费用按账号积分结算。"
+
 PROVIDERS = frozenset(
     """
-openai_image bfl_image bria_image dashscope_image google_imagen grok_image ideogram_image
-kling_official_image mai_image minimax_image recraft_image seedream_image openai_fal_image
-flux_image qwen_image_21 flux3_fal_image flux3_replicate_image wan_fal_video wan_replicate_video
-fal_3d atlas_3d atlas_image kling_o3_fal_image fal_elevenlabs_tts fal_elevenlabs_music
-azure_tts cartesia_tts dashscope_tts doubao_tts elevenlabs_tts fish_audio_tts google_tts
-inworld_tts mai_tts mistral_tts openai_tts piper_tts suno_music google_music grok_tts
-bria_fal_image gemini_fal_image gemini_replicate_image hunyuan_image ideogram_fal_image flux3_video comfyui_image comfyui_music comfyui_video gemini_omni_fal gemini_omni_video atlas_video higgsfield_video gemini_tts dashscope_asr heygen_catalog_tts heygen_avatar heygen_voice_convert kling_avatar elevenlabs_soundtrack ltx_video_local video_understand h3_max_video hunyuan_cloud_video jimeng_video wan_atlas_video seedance_replicate azure_stt mistral_stt music_gen freesound_music pixabay_music pexels_image pexels_video
-pixabay_image pixabay_video sora_video seedance_ark seedance_replicate_video seedance_video
-runway_video pika_video kling_video kling_official_video kling_o3_fal_video veo_video
-vidu_video minimax_video minimax_fal_video ltx_api_video grok_video heygen_video
-wan_video hunyuan_video cogvideo_video local_diffusion heygen_tts kling_tts
+atlas_3d atlas_image azure_stt azure_tts bfl_image bria_fal_image bria_image cartesia_tts
+comfyui_image comfyui_music dashscope_asr dashscope_image dashscope_tts doubao_tts
+elevenlabs_soundtrack elevenlabs_tts fal_3d fal_elevenlabs_music fal_elevenlabs_tts fish_audio_tts
+flux3_fal_image flux3_replicate_image flux_image freesound_music gemini_fal_image
+gemini_replicate_image gemini_tts google_imagen google_music google_tts grok_image grok_tts
+heygen_catalog_tts heygen_tts heygen_voice_convert hunyuan_image ideogram_fal_image ideogram_image
+inworld_tts kling_o3_fal_image kling_official_image kling_tts local_diffusion mai_image mai_tts
+minimax_image mistral_stt mistral_tts music_gen openai_fal_image openai_image openai_tts
+pexels_image pexels_video piper_tts pixabay_image pixabay_music pixabay_video qwen_image_21
+recraft_image seedream_image suno_music video_understand
 """.split()
 )
 PATH_KEYS = set(
@@ -222,13 +234,8 @@ def public_schema(tool):
             }.get(
                 tool.name,
                 [
-                    "text_to_video",
                     "text_to_3d",
                     "image_to_3d",
-                    "video_edit",
-                    "edit_video",
-                    "image_to_video",
-                    "reference_to_video",
                     "generate",
                     "synthesize",
                 ],
@@ -285,7 +292,15 @@ def public_schema(tool):
     }
 
 
+def uses_video_model(tool):
+    return tool.name in VIDEO_MODEL_KEYS or (
+        tool.capability in {"video_generation", "avatar"} and tool.name not in STOCK_VIDEO
+    )
+
+
 def info(tool):
+    if uses_video_model(tool):
+        raise ValueError(MANAGED_VIDEO_HINT)
     schema = public_schema(tool)
     executable = tool.name in (set(LOCAL) | PROVIDERS) and all(
         x in schema["properties"] for x in schema["required"]
@@ -305,7 +320,7 @@ def info(tool):
         "key": tool.name,
         "name": tool.name,
         "kind": "tool",
-        "capability": tool.capability,
+        "capability": "clip_retrieval" if tool.name in STOCK_VIDEO else tool.capability,
         "provider": tool.provider,
         "requires_source_upload": tool.name == "dashscope_asr",
         "description": (type(tool).__doc__ or "").strip().split("\n")[0][:280],
@@ -332,7 +347,8 @@ def run(payload):
     else:
         registry.discover()
         if payload["op"] == "catalog":
-            return [info(registry.get(n)) for n in registry.list_all()]
+            tools = (registry.get(name) for name in registry.list_all())
+            return [info(tool) for tool in tools if not uses_video_model(tool)]
         tool = registry.get(payload["key"])
         if not tool:
             raise ValueError("未知的 OpenMontage 工具")
@@ -370,13 +386,6 @@ def run(payload):
             # Several upstream tools use the image / video / audio prefix families.
             if tool.name == "subtitle_gen":
                 ext = "." + settings.get("format", "srt")
-            elif tool.name in {
-                "heygen_avatar",
-                "kling_avatar",
-                "lip_sync",
-                "talking_head",
-            }:
-                ext = ".mp4"
             elif tool.name in {"gemini_tts", "heygen_voice_convert"}:
                 ext = ".wav" if tool.name == "gemini_tts" else ".mp3"
             elif tool.name in {"fal_3d", "atlas_3d"}:

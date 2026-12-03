@@ -162,13 +162,15 @@ function AppRoutes({ location }: { location: Location }) {
 export default function App() {
   const location = useLocation()
   const slotsRef = useRef<Map<string, Location>>(new Map())
-  const slotKey = location.pathname + location.search
+  const fullPath = location.pathname + location.search
+  const slotKey = location.pathname === '/' ? '/' : fullPath
   const slots = slotsRef.current
   slots.set(slotKey, location)
   if (slots.size > MAX_KEEP_ALIVE_PAGES) {
     let excess = slots.size - MAX_KEEP_ALIVE_PAGES
     for (const key of slots.keys()) {
-      if (key === slotKey) continue
+      // The employee workspace owns drafts and queued turns while other pages are open.
+      if (key === slotKey || key === '/') continue
       slots.delete(key)
       excess -= 1
       if (excess <= 0) break
@@ -177,8 +179,8 @@ export default function App() {
 
   // 通知隐藏中的页面(如超级员工浏览器工作台)让出原生窗口,避免遮挡/黑屏
   useEffect(() => {
-    window.dispatchEvent(new CustomEvent('szyg:keep-alive-active-changed', { detail: { path: slotKey } }))
-  }, [slotKey])
+    window.dispatchEvent(new CustomEvent('szyg:keep-alive-active-changed', { detail: { path: fullPath } }))
+  }, [fullPath])
 
   return (
     <CloudAuthGate>

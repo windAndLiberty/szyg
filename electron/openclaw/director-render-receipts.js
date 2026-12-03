@@ -1,5 +1,7 @@
 const renderName = 'szyg-business__director-render'
-const renderId = 'mcp:szyg-business:' + renderName
+const generateName = 'szyg-business__content-video-create'
+const nativeId = name => 'mcp:szyg-business:' + name
+const videoTaskId = /^[A-Za-z0-9_-]{1,96}$/
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 
 function parsed(value) {
@@ -8,11 +10,17 @@ function parsed(value) {
   catch { return null }
 }
 
-function renderInvocation(block) {
-  if (typeof block.id !== 'string' || !block.id) return false
-  const args = parsed(block.arguments)
-  if (block.name === 'tool_call') return args?.id === renderId && uuid.test(args.args?.project_id)
-  return block.name === renderName && uuid.test(args?.project_id)
+function invocation(block) {
+  if (typeof block.id !== 'string' || !block.id) return null
+  const wrapped = block.name === 'tool_call'
+  const input = parsed(block.arguments)
+  const toolId = wrapped ? input?.id : nativeId(block.name)
+  const args = wrapped ? input?.args : input
+  if (toolId === nativeId(renderName) && typeof args?.project_id === 'string' && uuid.test(args.project_id)) return {name:block.name, toolId, kind:'render'}
+  if (toolId === nativeId(generateName) && args?.confirmed === true && typeof args.request_id === 'string' && uuid.test(args.request_id)) {
+    return {name:block.name, toolId, kind:'generation', requestId:args.request_id.toLowerCase()}
+  }
+  return null
 }
 
 function nativeTextResult(block) {
@@ -28,40 +36,58 @@ function textResults(message) {
     .map(nativeTextResult).filter(Boolean)
 }
 
-function renderReceipt(message) {
+function receiptOutputs(message, call) {
   const wrapper = message.toolName === 'tool_call'
   const envelopes = wrapper ? [message.details, ...textResults(message)] : [message]
   for (const envelope of envelopes) {
-    if (wrapper && envelope?.tool?.id !== renderId) continue
+    if (wrapper && envelope?.tool?.id !== call.toolId) continue
     const result = wrapper ? envelope.result : envelope
-    const receipts = [result?.details?.structuredContent, ...textResults(result)]
-    for (const receipt of receipts) {
+    for (const receipt of [result?.details?.structuredContent, result?.structuredContent, ...textResults(result)]) {
       const payload = receipt?.data || receipt?.result || receipt
-      if (typeof payload?.job_id === 'string' && uuid.test(payload.job_id)) return payload.job_id
+      if (call.kind === 'render') {
+        if (typeof payload?.job_id === 'string' && uuid.test(payload.job_id)) {
+          return [{kind:'render', id:payload.job_id}]
+        }
+      } else if (payload?.request_id === call.requestId && (payload.ok === true || (payload.ok === false && payload.status === 'partial')) &&
+          Array.isArray(payload.tasks)) {
+        // Only the signed-in submit endpoint's accepted task records are eligible for polling.
+        return payload.tasks.slice(0, 4)
+          .filter(task => typeof task?.task_id === 'string' && videoTaskId.test(task.task_id))
+          .map(task => ({kind:'generation', id:task.task_id}))
+      }
     }
   }
+  return []
 }
 
-function directorRenderJobs(messages) {
+function directorRenderOutputs(messages) {
   const calls = new Map()
-  const jobs = new Set()
+  const batches = []
+  const seen = new Set()
   for (const message of messages) {
     if (message?.role === 'assistant' && Array.isArray(message.content)) {
       for (const block of message.content) {
         if (block?.type !== 'toolCall') continue
         // A reused call ID may now identify a different tool.
         calls.delete(block.id)
-        if (renderInvocation(block)) calls.set(block.id, block.name)
+        const call = invocation(block)
+        if (call) calls.set(block.id, call)
       }
     } else if (message?.role === 'toolResult') {
-      const name = calls.get(message.toolCallId)
+      const call = calls.get(message.toolCallId)
       calls.delete(message.toolCallId)
-      if (!name || name !== message.toolName) continue
-      const jobId = renderReceipt(message)
-      if (jobId) jobs.add(jobId)
+      if (!call || call.name !== message.toolName) continue
+      const outputs = []
+      for (const output of receiptOutputs(message, call)) {
+        const key = output.kind + ':' + output.id
+        if (seen.has(key)) continue
+        seen.add(key)
+        outputs.push(output)
+      }
+      if (outputs.length) batches.push(outputs)
     }
   }
-  return [...jobs]
+  return batches.reverse().flat()
 }
 
-module.exports = { directorRenderJobs }
+module.exports = { directorRenderOutputs }

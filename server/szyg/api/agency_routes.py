@@ -12,7 +12,7 @@ from threading import Lock
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 import uuid
 from datetime import datetime, timezone
@@ -1161,6 +1161,7 @@ class ExpertChange(ConversationExpertRequest):
 
 class ExpertTurn(ConversationExpertRequest):
     message: str = Field(max_length=8192)
+    choices: dict[Annotated[str, Field(min_length=1, max_length=96)], StrictBool] = Field(default_factory=dict, max_length=200)
 
 
 def _conversation_catalog() -> dict[str, dict]:
@@ -1188,7 +1189,10 @@ def _expert_reference(item: dict, limit: int) -> str:
 def _conversation_expert_state(request: ConversationExpertRequest, action: str = "get", value: str = ""):
     catalog = _conversation_catalog()
     try:
-        state = conversation_experts.selection(request.agent_id, request.session_key, catalog, action=action, value=value)
+        state = conversation_experts.selection(
+            request.agent_id, request.session_key, catalog, action=action, value=value,
+            choices=request.choices if isinstance(request, ExpertTurn) else None,
+        )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     except KeyError as exc:

@@ -79,3 +79,19 @@ def test_manual_limit_catalog_and_private_storage(experts):
 def test_every_automatic_domain_has_a_bundled_commercial_profile(experts):
     catalog = {a["slug"] for a in experts.get(f"{BASE}/catalog").json()}
     assert set(conversation_experts._CUES) <= catalog
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_queued_message_expert_choices_are_applied_as_a_group(experts, private):
+    ctx = conversation(private=private)
+    def resolve(choices):
+        return experts.post(f"{BASE}/resolve", json={**ctx, "message": "请继续", "choices": choices})
+
+    initial = [RED, FINANCE, "design-ui-designer"]
+    assert [item["slug"] for item in resolve(dict.fromkeys(initial, True)).json()["active"]] == initial
+    assert resolve({RED: False, "product-manager": True, "design-ux-researcher": True}).status_code == 422
+    assert resolve({RED: False, "unknown": True}).status_code == 404
+    assert resolve({RED: "false"}).status_code == 422
+    assert [item["slug"] for item in experts.get(BASE, params=ctx).json()["active"]] == initial
+    replaced = resolve({"product-manager": True, RED: False})
+    assert {item["slug"] for item in replaced.json()["active"]} == {*initial[1:], "product-manager"}

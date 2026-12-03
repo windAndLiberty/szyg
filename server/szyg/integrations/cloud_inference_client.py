@@ -7,6 +7,7 @@ import base64
 import logging
 import mimetypes
 import time
+import tempfile
 import uuid
 from pathlib import Path
 from typing import AsyncGenerator
@@ -38,6 +39,10 @@ class CloudInferenceError(IntegrationError):
         super().__init__(message)
         self.status_code = status_code
         self.request_id = request_id
+
+
+class CloudCreditBudgetError(CloudInferenceError):
+    """A request declined before inference by the account's prepaid wallet."""
 
 
 class CloudInferenceClient:
@@ -95,12 +100,19 @@ class CloudInferenceClient:
                 raise CloudInferenceError("登录状态已失效，请重新登录", status_code=401, request_id=request_id)
             if response.status_code == 403:
                 message = "服务授权已到期，请联系管理员" if "到期" in detail_message else "当前账户暂时无法使用此能力，请联系管理员"
-                if not str((payload or {}).get("capability", "")).startswith(EMPLOYEE_PREFIX):
+                if not path.startswith("/api/v1/inference/video/tasks") and not str((payload or {}).get("capability", "")).startswith(EMPLOYEE_PREFIX):
                     cloud_auth.note_auth_error(message)
                 raise CloudInferenceError(message, status_code=403, request_id=request_id)
             if response.status_code == 429:
-                message = "Credits 余额不足，请联系管理员" if any(word in detail_message.lower() for word in ("credit", "余额", "额度")) else "请求较多，请稍后重试"
+                if detail_message.casefold().startswith("credits 余额不足"):
+                    raise CloudCreditBudgetError("Credits 余额不足，请联系管理员", status_code=429, request_id=request_id)
+                message = "Credits 钱包暂不可用" if detail_message.startswith("Credits 钱包暂不可用") else "请求较多，请稍后重试"
                 raise CloudInferenceError(message, status_code=429, request_id=request_id)
+            if path.startswith("/api/v1/inference/video/tasks"):
+                if method == "GET" and response.status_code == 404 and detail == "任务不存在":
+                    raise CloudInferenceError("当前账号找不到这个视频任务", status_code=404, request_id=request_id)
+                if response.status_code == 409:
+                    raise CloudInferenceError("原视频请求尚无可用回执，请保留原请求编号", status_code=409, request_id=request_id)
             if str((payload or {}).get("capability", "")).startswith(EMPLOYEE_PREFIX):
                 if response.status_code == 400 and "能力类型与接口" in detail_message:
                     message = "云端尚未启用指定模型，请在对话中选择自动模型后重试"
@@ -276,7 +288,7 @@ class CloudInferenceClient:
         path.write_bytes(content)
         return str(path)
 
-    async def generate_video(self, prompt: str, image_url: str | None = None, reference_assets: list[dict] | None = None, model: str = "", duration: int = 5, size: str = "720p", ratio: str = "9:16", native_audio: bool = False) -> dict:
+    async def generate_video(self, prompt: str, image_url: str | None = None, reference_assets: list[dict] | None = None, model: str = "", duration: int = 5, size: str = "720p", ratio: str = "9:16", native_audio: bool = False, *, idempotency_key: str = "") -> dict:
         del model
         content: list[dict] = [{"type": "text", "text": prompt}]
         if image_url:
@@ -288,8 +300,14 @@ class CloudInferenceClient:
             elif kind == "text" and url:
                 content[0]["text"] += f"\n\n参考内容：{url[:1800]}"
         payload = {"content": content, "resolution": size, "ratio": ratio, "duration": duration, "generate_audio": native_audio, "watermark": False}
-        result = await self._request("POST", "/api/v1/inference/video/tasks", self._body("video.standard", payload))
-        return {"task_id": result.get("task_id", ""), "status": result.get("status", "queued"), "model": "video.standard", "prompt": prompt}
+        body = self._body("video.standard", payload)
+        if idempotency_key:
+            body["idempotency_key"] = idempotency_key
+        result = await self._request("POST", "/api/v1/inference/video/tasks", body)
+        if not result.get("task_id"):
+            raise CloudInferenceError("未收到视频任务编号，请沿用原请求编号核对", status_code=502)
+        return {"task_id": result["task_id"], "status": result.get("status", "queued"), "model": "video.standard",
+                "prompt": prompt, "request_id": result.get("request_id", "")}
 
     async def upload_reference(self, path: str) -> str:
         """Upload a local reference through the authenticated, short-lived gateway."""
@@ -375,7 +393,7 @@ class CloudInferenceClient:
         del model
         data = await self._request("GET", f"/api/v1/inference/video/tasks/{task_id}")
         status = data.get("status", "unknown")
-        return {"task_id": task_id, "status": status, "video_url": (data.get("content") or {}).get("video_url", ""), "progress": 100 if status == "succeeded" else (50 if status in {"running", "processing"} else 0), "error": data.get("error", "")}
+        return {"task_id": task_id, "request_id": data.get("request_id", ""), "status": status, "video_url": (data.get("content") or {}).get("video_url", ""), "progress": 100 if status == "succeeded" else (50 if status in {"running", "processing"} else 0), "error": data.get("error", "")}
 
     async def omni_human_image_audio_drive(
         self,
@@ -439,16 +457,25 @@ class CloudInferenceClient:
         }
 
     async def download_video(self, video_url: str, output_name: str = "", output_dir: str | None = None) -> str:
-        async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
-            response = await client.get(video_url)
-            response.raise_for_status()
         if output_dir is None:
             from szyg.media_storage import get_media_output_dir
             out = get_media_output_dir("video")
         else:
-            out = Path(output_dir); out.mkdir(parents=True, exist_ok=True)
+            out = Path(output_dir)
+            out.mkdir(parents=True, exist_ok=True)
         path = out / (output_name or f"szyg_video_{int(time.time())}_{uuid.uuid4().hex[:6]}.mp4")
-        path.write_bytes(response.content)
+        # A concurrent status poll must only see complete, playable files.
+        with tempfile.TemporaryDirectory(dir=out) as directory:
+            staged = Path(directory) / "download.mp4"
+            async with httpx.AsyncClient(timeout=180, trust_env=False) as client:
+                async with client.stream("GET", video_url) as response:
+                    response.raise_for_status()
+                    with staged.open("wb") as stream:
+                        async for chunk in response.aiter_bytes():
+                            stream.write(chunk)
+            if not staged.stat().st_size:
+                raise CloudInferenceError("视频文件尚未就绪，请稍后查询原任务", status_code=502)
+            staged.replace(path)
         return str(path)
 
     async def text_to_speech(self, text: str, voice_id: str = "zh_female_xiaoyi", emotion: str = "neutral", speed: float = 1.0, pitch: int = 0, output_name: str = "", output_dir: str | None = None, *, reference_audio_url: str = "") -> str:

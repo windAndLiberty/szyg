@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 import yaml
 
 from szyg import openmontage_runtime as runtime
+from szyg.resources.openmontage.worker import MANAGED_VIDEO_HINT, VIDEO_MODEL_KEYS
 from szyg.media_storage import (
     get_media_output_dir,
     media_url_for_path,
@@ -37,6 +38,18 @@ video_path music_path primary_audio secondary_audio clips""".split()
 )
 _TOOL_CACHE = (0.0, [])
 install_runtime = runtime.install_runtime
+_VIDEO_ROUTE = {
+    "capabilities_tool": "content.video.capabilities",
+    "create_tool": "content.video.create",
+    "status_tool": "content.video.status",
+    "billing": "account_credits",
+}
+# These upstream manuals specifically instruct agents to submit AI video jobs outside the app.
+# Creative prompting references and local editing manuals remain available.
+_PROVIDER_VIDEO_MANUALS = {
+    "ai-video-gen", "avatar-video", "create-video", "faceswap", "gemini-omni", "ltx2", "minimax-h3",
+    "pika-h3-flex", "seedance-2-0", "seedance-2-5",
+}
 
 
 def _guides():
@@ -54,8 +67,11 @@ def _guides():
         ] = file
     for folder in ("skills", ".agents/skills"):
         for file in sorted((source / folder).rglob("*.md")):
+            relative = file.relative_to(source)
+            if relative.parts[:2] == (".agents", "skills") and relative.parts[2] in _PROVIDER_VIDEO_MANUALS:
+                continue
             if file.is_file() and file.resolve().is_relative_to(source):
-                result["skill:" + file.relative_to(source).as_posix()] = file
+                result["skill:" + relative.as_posix()] = file
     return result
 
 
@@ -72,6 +88,7 @@ def _tools():
 
 def capabilities() -> dict:
     status = runtime.capabilities()
+    status["video_generation"] = dict(_VIDEO_ROUTE)
     status["limits"] = {
         "max_scenes": 60,
         "min_scene_seconds": 0.5,
@@ -141,6 +158,7 @@ def catalog(
     start = max(0, offset)
     end = start + max(1, min(limit, 200))
     return {
+        "video_generation": dict(_VIDEO_ROUTE),
         "items": matched[start:end],
         "total": len(matched),
         "next_offset": end if end < len(matched) else None,
@@ -157,6 +175,7 @@ def guide(key: str, offset: int = 0, limit: int = 9000) -> dict:
     return {
         "key": key,
         "content": content[start:end],
+        "video_generation": dict(_VIDEO_ROUTE),
         "next_offset": end if end < len(content) else None,
         "source_url": runtime.SOURCE
         + "/blob/"
@@ -167,6 +186,8 @@ def guide(key: str, offset: int = 0, limit: int = 9000) -> dict:
 
 
 def tool_info(key: str) -> dict:
+    if key in VIDEO_MODEL_KEYS or key == _VIDEO_ROUTE["create_tool"]:
+        raise ValueError(MANAGED_VIDEO_HINT)
     for row in _tools():
         if row["key"] == key:
             return row
@@ -225,8 +246,18 @@ def list_projects() -> list[dict]:
     ]
 
 
+def _stage_tools(tools):
+    return list(dict.fromkeys(
+        _VIDEO_ROUTE["create_tool"] if name in VIDEO_MODEL_KEYS else name for name in tools
+    ))
+
+
 def get_project(project_id: str) -> dict:
-    return _read(_project(project_id) / "project.json")
+    project = _read(_project(project_id) / "project.json")
+    for stage in project.get("stages", []):
+        if "tools" in stage:
+            stage["tools"] = _stage_tools(stage["tools"])
+    return project
 
 
 def create_project(
@@ -253,7 +284,7 @@ def create_project(
             "name": stage["name"],
             "guide_key": skill if skill in guides else None,
             "produces": stage.get("produces", []),
-            "tools": stage.get("tools_available", []),
+            "tools": _stage_tools(stage.get("tools_available", [])),
             "review": stage.get("review_focus", []),
             "checkpoint": bool(stage.get("checkpoint_required")),
         })

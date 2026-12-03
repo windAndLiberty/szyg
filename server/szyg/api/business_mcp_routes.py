@@ -48,7 +48,7 @@ def _tool_catalog() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": item.get("parameters") or {},
-                "additionalProperties": item.get("domain") != "director",
+                "additionalProperties": item.get("domain") != "director" and not item["name"].startswith("content.video."),
                 **({"required": item["required"]} if item.get("required") else {}),
             },
             "annotations": {

@@ -168,3 +168,125 @@ test('selected application tools, attachments, skills and three experts share th
   assert.deepEqual(request.expectedToolOverrides, gateway.toolOverrides)
   manager.clearTrackedRun(params.sessionKey, run.runId)
 })
+
+test('a queued turn changes its own settings and resources only on idle admission', async t => {
+  const { manager, session, calls } = fixture(t)
+  const { params, gateway } = session()
+  delete gateway.toolOverrides.skills.canvas
+  const expertRequests = []
+  manager.options.desktopToken = 'fixture'
+  manager.options.backendPort = await localServer(t, (req, body) => {
+    assert.equal(req.headers['x-szyg-desktop-token'], 'fixture')
+    expertRequests.push(body)
+    return { workContext: {page: '专家', detail: {expert1:'finance-financial-analyst'}} }
+  })
+  const requestId = randomUUID()
+  const turn = { ...params, requestId, waitForIdle: true, message: '下一轮', locale: 'en-US',
+    model: 'kimi-k3-1-pro-261024', deepThinking: true, permissionMode: 'full',
+    resourceChoices: {experts: {'finance-financial-analyst': true}, skills: {canvas: true}, capabilities: {[inspect]: true}} }
+  gateway.hasActiveRun = true
+  assert.deepEqual(await manager.sendRun(turn), {admitted: false, status:'busy'})
+  assert.equal(calls.some(row => row.method === 'sessions.patch'), false)
+  assert.equal(expertRequests.length, 0)
+  gateway.hasActiveRun = false
+  gateway.archived = true
+  await assert.rejects(manager.sendRun(turn), /此对话不可修改/)
+  assert.equal(expertRequests.length, 0)
+  gateway.archived = false
+  await assert.rejects(manager.sendRun({...turn, resourceChoices: {skills: {canvas: true}, capabilities: {'nonexistent': true}}}), /没有可用/)
+  assert.deepEqual((await manager.skillSelection(params)).selected, [])
+  assert.equal(calls.some(row => row.method === 'sessions.patch'), false)
+  await assert.rejects(manager.sendRun({...turn, resourceChoices: {skills: {canvas: 'false'}}}), /选择无效/)
+  await assert.rejects(manager.sendRun({...turn, requestId:'bad'}), /编号无效/)
+  await manager.sendRun(turn)
+  assert.deepEqual(expertRequests, [{session_key:params.sessionKey, agent_id:'main', message:'下一轮', locale:'en-US', choices:{'finance-financial-analyst':true}}])
+  const changes = calls.filter(row => row.method === 'sessions.patch')
+  assert.equal(changes.length, 1)
+  assert.equal(changes[0].params.permissionMode, 'full')
+  assert.equal(changes[0].params.model, 'xiaoyu-managed/kimi-k3-1-pro-261024')
+  const sent = calls.find(row => row.method === 'chat.send').params
+  assert.equal(sent.idempotencyKey, requestId)
+  assert.equal(sent.resourceChoices, undefined)
+  assert.equal(sent.workContext.detail['本轮先读取并应用所选技能的 SKILL.md'], 'canvas')
+  assert.equal(sent.workContext.detail['优先通过 tool_search 查找适用能力'], inspect)
+})
+
+test('an unknown admission acknowledgment and a retry use one message identity', async t => {
+  const { manager, session, calls } = fixture(t)
+  const { params } = session()
+  const send = { ...params, requestId: randomUUID(), message:'仅发送一次', waitForIdle:true }
+  const rpc = manager.rpc
+  let offline = true
+  let dispatches = 0
+  manager.rpc = async (method, input) => {
+    if (offline && method === 'sessions.describe') throw Error('disconnected')
+    if (method === 'chat.send') {
+      dispatches++
+      assert.equal(input.idempotencyKey, send.requestId)
+      throw Error('connection closed')
+    }
+    return rpc(method,input)
+  }
+  assert.deepEqual(await manager.sendRun(send), {admitted:false, status:'unavailable'})
+  assert.equal(dispatches, 0)
+  offline = false
+  assert.deepEqual(await manager.sendRun(send), {admitted:null, runId:send.requestId, status:'unknown'})
+  assert.deepEqual(await manager.sendRun(send), {admitted:null, runId:send.requestId, status:'unknown'})
+  manager.handleEvent({event:'chat', payload:{sessionKey:params.sessionKey,runId:send.requestId,state:'final'}})
+  assert.deepEqual(await manager.sendRun(send), {runId:send.requestId,status:'completed'})
+  assert.equal(dispatches, 1)
+  assert.equal(calls.filter(row => row.method === 'sessions.patch').length, 1)
+})
+
+test('idle after a lost acknowledgement leaves the same message eligible for deliberate retry', async t => {
+  const { manager, session } = fixture(t)
+  const { params, gateway } = session()
+  const rpc = manager.rpc
+  const received = []
+  manager.rpc = async (method, input) => {
+    if (method !== 'chat.send') return rpc(method, input)
+    received.push(input)
+    if (received.length === 1) throw Error('timeout')
+    return {runId:input.idempotencyKey,status:'started'}
+  }
+  const turn = {...params, requestId: randomUUID(), message: '一次发送', waitForIdle:true}
+  const unknown = {admitted:null, runId:turn.requestId, status:'unknown'}
+  assert.deepEqual(await manager.sendRun(turn), unknown)
+  gateway.hasActiveRun = true
+  assert.equal((await manager.runStatus(params)).runId, null)
+  assert.deepEqual(await manager.sendRun(turn), unknown)
+  gateway.hasActiveRun = false
+  manager.activeSessionStartedAt.set(params.sessionKey, Date.now()-10000)
+  assert.equal((await manager.runStatus(params)).active, false)
+  assert.equal(manager.finishedRunSessions.has(turn.requestId), false)
+  assert.equal(received.length, 1)
+  manager.readSubmittedTurnReceipt = async () => false
+  assert.deepEqual(await manager.sendRun(turn), unknown)
+  assert.equal(received.length, 1)
+  assert.equal((await manager.sendRun({...turn, retryUncertain:true})).runId, turn.requestId)
+  assert.deepEqual(received[1], received[0])
+})
+
+test('manual retry recovers a durable user receipt even after the manager restarts', async t => {
+  const { manager, session, calls } = fixture(t)
+  const { params } = session()
+  const requestId = randomUUID()
+  const {DatabaseSync} = require('node:sqlite')
+  const dir = path.join(manager.stateDir, 'agents', params.agentId, 'agent')
+  fs.mkdirSync(dir, {recursive:true})
+  const db = new DatabaseSync(path.join(dir, 'openclaw-agent.sqlite'))
+  db.exec(`
+    CREATE TABLE transcript_event_identities(session_id, message_idempotency_key);
+    CREATE TABLE session_windows(session_id, session_key);
+    CREATE TABLE session_pending_inputs(session_key, run_id);
+    CREATE TABLE session_input_completions(session_key, run_id);
+  `)
+  db.prepare('INSERT INTO session_windows VALUES (?, ?)').run('fixture', params.sessionKey)
+  db.prepare('INSERT INTO transcript_event_identities VALUES (?, ?)').run('fixture', requestId + ':user')
+  db.close()
+  assert.deepEqual(await manager.sendRun({...params,requestId,message:'已送达',retryUncertain:true,waitForIdle:true}),
+    {admitted:true,runId:requestId,status:'completed'})
+  assert.equal(calls.filter(row => row.method === 'chat.send').length, 0)
+  const other = session()
+  assert.equal(await manager.readSubmittedTurnReceipt(other.params.sessionKey,other.params.agentId,requestId), false)
+})

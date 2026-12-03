@@ -193,6 +193,8 @@ def create_app() -> FastAPI:
     except Exception as e:
         logger.warning(f"Skipped pipeline_endpoint: {e}")
 
+    _try_include(app, "szyg.api.managed_video_routes")
+
     # Video — use direct import to ensure it loads
     try:
         from szyg.api.video_endpoint import router as video_router

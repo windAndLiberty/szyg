@@ -35,8 +35,8 @@ def director_capabilities():
                           required=(("project_id",) if project_scope else ()) + required)
 
     return [
-        query("capabilities", "导演制作环境", "检查 OpenMontage 版本、依赖、安装状态和可用制作能力。", "/capabilities"),
-        query("catalog", "检索制作能力", "发现上游流水线、风格模板、工具和导演知识。", "/catalog", {
+        query("capabilities", "导演制作环境", "检查本地 OpenMontage 剪辑与合成环境。查看当前账号的视频生成能力请用 content.video.capabilities。", "/capabilities"),
+        query("catalog", "检索制作能力", "发现本机制作流程、风格、剪辑工具和导演知识。视频模型生成使用 content.video.create。", "/catalog", {
             "query": text, "kind": {"type":"string", "enum":["all","tool","pipeline","skill","style"]},
             "limit": {"type":"integer", "minimum":1,"maximum":200}, "offset":{"type":"integer","minimum":0}}),
         query("guide", "读取制作指南", "读取目录返回的流水线、风格或知识 key；长内容按 next_offset 继续。", "/guide", {**key, "offset":{"type":"integer","minimum":0}, "limit":{"type":"integer","minimum":1,"maximum":16000}}, ("key",)),
@@ -50,7 +50,7 @@ def director_capabilities():
                  ProjectEdit, "", project_scope=True, method="PUT"),
         mutation("render", "渲染本地成片", "导出当前版本 MP4。输出 url 可交付；若返回排队/运行中，用 director.job 查询。",
                  Export, "/render", project_scope=True),
-        mutation("run_tool", "执行 OpenMontage 工具", "先查 director.tool_info。requires_approval 为真时说明所选服务商、发送的素材和费用，取得同意后传 confirmed=true。新任务分配 UUID，重试沿用该值，返回 job_id 可查询。",
+        mutation("run_tool", "执行 OpenMontage 工具", "执行剪辑等制作工具前查 director.tool_info。requires_approval 为真时说明所选服务、发送的素材和费用，取得同意后传 confirmed=true。新任务使用 UUID，重试沿用原值。视频模型生成使用 content.video.create。",
                  AdvancedTool, "/tools", project_scope=True, risk="external"),
         mutation("install", "安装制作环境", "下载并安装固定版本的 OpenMontage 及依赖；取得用户同意后执行并查询任务。",
                  Installation, "/install", risk="external"),

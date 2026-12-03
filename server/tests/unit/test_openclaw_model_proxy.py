@@ -175,6 +175,54 @@ def test_employee_model_proxy_preserves_retryability(
     assert observed == [("POST", "https://example.test/api/v1/inference/chat", "text.employee.doubao-seed-evolving")]
 
 
+@pytest.mark.parametrize("model", ["text.reasoning", "doubao-seed-evolving"])
+def test_openclaw_wallet_limit_is_turn_local_and_the_next_request_can_succeed(monkeypatch, model):
+    monkeypatch.setenv("SZYG_OPENCLAW_MODEL_TOKEN", "test-token")
+    monkeypatch.setattr(cloud_inference_client, "cloud_auth", SimpleNamespace(
+        access_token=lambda: "account-token",
+        config={"control_url": "https://example.test", "app_version": "test"},
+    ))
+    observed = []
+
+    async def managed_request(self, method, url, *, headers, json):
+        observed.append(json["capability"])
+        if len(observed) == 1:
+            return httpx.Response(429, json={"detail": "Credits 余额不足，请联系管理员调整额度"})
+        return httpx.Response(200, json={"routed_model": model, "data": {"choices": [
+            {"message": {"content": "ok"}},
+        ]}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", managed_request)
+    request = {"model": model, "stream": True}
+    rejected = asyncio.run(routes.openclaw_chat(request, authorization="Bearer test-token"))
+    assert rejected.status_code == 422
+    assert b'"type":"invalid_request_error"' in rejected.body
+    assert b'"code":"xiaoyu_turn_budget"' in rejected.body
+    assert "本轮请求需要更多可用积分".encode() in rejected.body
+
+    allowed = asyncio.run(routes.openclaw_chat(request, authorization="Bearer test-token"))
+    assert allowed.status_code == 200 and b'"content": "ok"' in allowed.body
+    capability = model if model.startswith("text.") else "text.employee." + model
+    assert observed == [capability, capability]
+
+
+def test_openclaw_provider_throttling_still_returns_429(monkeypatch):
+    monkeypatch.setenv("SZYG_OPENCLAW_MODEL_TOKEN", "test-token")
+    monkeypatch.setattr(cloud_inference_client, "cloud_auth", SimpleNamespace(
+        access_token=lambda: "account-token",
+        config={"control_url": "https://example.test", "app_version": "test"},
+    ))
+
+    async def managed_request(*_args, **_kwargs):
+        return httpx.Response(429, json={"detail": "请求较多，请稍后重试"})
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", managed_request)
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(routes.openclaw_chat({"model": "text.fast"}, authorization="Bearer test-token"))
+    assert exc.value.status_code == 429
+    assert "请求较多" in exc.value.detail
+
+
 def test_employee_model_catalog_distinguishes_gateway_and_account_status():
     from szyg.employee_models import employee_model_catalog
     old = employee_model_catalog({"items": [{"alias": "text.employee.doubao-seed-evolving", "available": True}]})

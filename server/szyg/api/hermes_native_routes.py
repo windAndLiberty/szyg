@@ -20,7 +20,7 @@ from szyg.employee_models import EMPLOYEE_MODELS
 from szyg.execution_kernel import get_execution_kernel
 from szyg.hermes_capabilities import get_hermes_capability_registry
 from szyg.hermes_process_manager import hermes_process_manager
-from szyg.integrations.cloud_inference_client import CloudInferenceClient
+from szyg.integrations.cloud_inference_client import CloudCreditBudgetError, CloudInferenceClient
 from szyg.models.common import IntegrationError
 
 
@@ -400,6 +400,14 @@ async def _openai_chat_completion(body: dict[str, Any], *, employee_runtime: boo
             result = await client._request("POST", "/api/v1/inference/chat", client._body(capability, payload))
             data = result.get("data") or {}
     except IntegrationError as exc:
+        if employee_runtime and isinstance(exc, CloudCreditBudgetError):
+            # The account's prepaid budget rejected this turn before dispatch.
+            # OpenClaw treats provider billing errors as credentials on cooldown.
+            return JSONResponse(status_code=422, content={"error": {
+                "type": "invalid_request_error",
+                "code": "xiaoyu_turn_budget",
+                "message": "本轮请求需要更多可用积分。",
+            }})
         message = str(exc)
         status_code = int(getattr(exc, "status_code", 503))
         raise HTTPException(status_code=status_code, detail=message) from exc

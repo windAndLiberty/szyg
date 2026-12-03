@@ -19,9 +19,11 @@ import {
 } from 'lucide-react'
 import EmployeeActionsMenu from '@/components/employees/EmployeeActionsMenu'
 import { EmployeeMediaMessage, DirectorRuntimeInfo, type EmployeeAsset } from '@/components/employees/DirectorMedia'
+import EmployeeMarkdownMessage from '@/components/employees/EmployeeMarkdownMessage'
 import DirectorRenderStatus, { useDirectorRenders } from '@/components/employees/DirectorRenderStatus'
 import { useConversationRuns } from '@/components/employees/useConversationRuns'
-import EmployeeComposer from '@/components/employees/EmployeeComposer'
+import EmployeeComposer, { type ComposerResourceChanges } from '@/components/employees/EmployeeComposer'
+import { useEmployeeTurnQueue, type PreparedEmployeeTurn, type TurnReceipt } from '@/components/employees/useEmployeeTurnQueue'
 import { useConversationExperts } from '@/lib/useConversationExperts'
 import RobotAvatar, { defaultRobotPreset, XIAOYU_AVATAR } from '@/components/ui/RobotAvatar'
 import { EmployeeEditor, EmployeeModal, employeeModelUnavailableReason, useEmployeeModels, type AccessMode, type EmployeeProfile } from '@/components/employees/EmployeeEditor'
@@ -106,7 +108,8 @@ type Message = {
 
 const emptyMessages: Message[] = []
 const terminalRunStates = new Set(['completed', 'failed', 'cancelled'])
-type DraftSend = {message: Message; matchingMessages: number}
+type ConversationOptions = { model?: string; permissionMode?: AccessMode }
+const noResourceChanges: ComposerResourceChanges = {}
 type Routine = Record<string, unknown>
 
 const statusLabels: Record<string, string> = {
@@ -123,9 +126,14 @@ function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
+const turnBudgetError = /xiaoyu_turn_budget|本轮请求需要更多可用积分/i
+const providerCoolingDown = /auth\/billing failure/i
+
 function userFacingError(reason: unknown): string {
   const message = (reason instanceof Error ? reason.message : String(reason || '')).replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/, '')
-  if (/credits?.*(余额不足|insufficient)|余额不足|billing error|auth\/billing failure|balance and usage limits/i.test(message)) {
+  if (turnBudgetError.test(message)) return translateCurrent('employee.turnBudget')
+  if (providerCoolingDown.test(message)) return translateCurrent('employee.modelCoolingDown')
+  if (/credits?.*(余额不足|insufficient)|余额不足|billing error|balance and usage limits/i.test(message)) {
     return translateCurrent('Credits 余额不足，请充值后重试。')
   }
   if (/too many requests|请求较多|rate.?limit/i.test(message)) {
@@ -137,12 +145,25 @@ function userFacingError(reason: unknown): string {
   return message || translateCurrent('操作暂时没有完成，请稍后重试。')
 }
 
-function textContent(content: unknown): string {
+function isIntermediatePhase(phase: unknown): boolean {
+  return phase === 'commentary' || phase === 'analysis' || phase === 'thinking'
+}
+
+function isIntermediateText(block: Record<string, unknown>): boolean {
+  if (isIntermediatePhase(block.phase)) return true
+  const signature = block.textSignature
+  if (typeof signature !== 'string' || signature.length > 1024 || !signature.startsWith('{')) return false
+  try { return isIntermediatePhase(asRecord(JSON.parse(signature)).phase) } catch { return false }
+}
+
+function textContent(content: unknown, assistant: boolean): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content.map((part) => {
     if (typeof part === 'string') return part
     const row = asRecord(part)
+    if (row.type !== undefined && row.type !== 'text' && row.type !== 'input_text' && row.type !== 'output_text') return ''
+    if (assistant && isIntermediateText(row)) return ''
     return typeof row.text === 'string' ? row.text : ''
   }).filter(Boolean).join('\n')
 }
@@ -213,20 +234,30 @@ function eventError(payload: Record<string, unknown>): string {
 
 function normalizeHistory(result: Record<string, unknown>): Message[] {
   const rows = Array.isArray(result.messages) ? result.messages : []
-  return rows.map((value, index) => {
+  return rows.flatMap((value, index) => {
     const row = asRecord(value)
-    const role: Message['role'] = row.role === 'user' || row.role === 'system' ? row.role : 'assistant'
-    const rawText = textContent(row.content) || String(row.text || '')
-    const text = role === 'assistant' && (/^Your request couldn't be completed:/i.test(rawText) || /auth\/billing failure|route-compatible authentication source/i.test(rawText))
+    const { role } = row
+    if (role !== 'user' && role !== 'assistant') return []
+    if (role === 'assistant') {
+      const stopReason = String(row.stopReason ?? row.stop_reason ?? '')
+      const calledTool = Array.isArray(row.content) && row.content.some(part =>
+        /^(?:toolCall|tool_use|tool_call|function_call)$/i.test(String(asRecord(part).type || '')))
+      if (isIntermediatePhase(row.phase) || /^(?:toolUse|tool_calls|function_call)$/i.test(stopReason)
+        || calledTool || (Array.isArray(row.tool_calls) && row.tool_calls.length > 0)) return []
+    }
+    const rawText = textContent(row.content ?? row.text, role === 'assistant')
+    if (!rawText.trim()) return []
+    const text = role === 'assistant' && (/^Your request couldn't be completed:|route-compatible authentication source/i.test(rawText)
+      || providerCoolingDown.test(rawText) || turnBudgetError.test(rawText))
       ? userFacingError(rawText)
       : rawText
-    return {
+    return [{
       id: String(asRecord(row.__openclaw).id || row.id || `${index}`),
       role,
       text,
       timestamp: typeof row.timestamp === 'number' ? row.timestamp : undefined,
-    }
-  }).filter((item) => item.text)
+    }]
+  })
 }
 
 function eventMatches(event: TimelineEvent, employeeId: string, sessionKey: string) {
@@ -342,7 +373,7 @@ function RoutineCard({ routine, onPause, onRun }: {
 }
 
 export default function EmployeeWorkspace() {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
   const api = window.electronAPI?.openClaw
   const legacyMode = !api
   const pageActive = useKeepAlivePageActive()
@@ -362,8 +393,6 @@ export default function EmployeeWorkspace() {
   const historyRequest = useRef(0)
   const [histories, setHistories] = useState<Record<string, Message[]>>({})
   const historyReads = useRef(new Map<string, object>())
-  const [outbound, setOutbound] = useState<Record<string, DraftSend>>({})
-  const dispatching = useRef(new Set<string>())
   const [chatErrors, setChatErrors] = useState<Record<string, string>>({})
   const [allEvents, setEvents] = useState<TimelineEvent[]>([])
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({})
@@ -378,7 +407,8 @@ export default function EmployeeWorkspace() {
   const menuTrigger = useRef<HTMLButtonElement | null>(null)
   const [directorEngineOpen, setDirectorEngineOpen] = useState(false)
   const [avatarId, setAvatarId] = useState('')
-  const [draftOptions, setDraftOptions] = useState<Record<string, { model?: string; permissionMode?: AccessMode }>>({})
+  const [draftOptions, setDraftOptions] = useState<Record<string, ConversationOptions>>({})
+  const [resourceDrafts, setResourceDrafts] = useState<Record<string, ComposerResourceChanges>>({})
   const [configuring, setConfiguring] = useState(false)
   const configuringRef = useRef(false)
   const initialSelection = useRef(false)
@@ -420,13 +450,14 @@ export default function EmployeeWorkspace() {
   const readOnlyHistory = Boolean(activeSession && (activeSession.canConfigure === false || activeSession.archived))
   const canConfigure = !activeSessionKey || (activeSession?.canConfigure === true && !readOnlyHistory)
   const events = useMemo(() => allEvents.filter(event => eventMatches(event,activeEmployeeId,activeSessionKey)), [allEvents,activeEmployeeId,activeSessionKey])
-  const selectedOptions = activeSessionKey ? activeSession : draftOptions[activeEmployee?.id || '']
-  const preferredModel = selectedOptions?.model || activeEmployee?.model || 'auto'
+  const selectedOptions = draftOptions[draftKey]
+  const resourceChanges = resourceDrafts[draftKey] || noResourceChanges
+  const preferredModel = selectedOptions?.model || activeSession?.model || activeEmployee?.model || 'auto'
   const usingAutomaticModel = canConfigure && Boolean(employeeModelUnavailableReason(modelCatalog, preferredModel))
   const model = usingAutomaticModel ? 'auto' : preferredModel
   const fixedReasoning = model === 'kimi-k3-1-pro-261024'
   const useReasoning = fixedReasoning || deepThinking
-  const permissionMode = selectedOptions?.permissionMode || activeEmployee?.permissionMode || 'guarded'
+  const permissionMode = selectedOptions?.permissionMode || activeSession?.permissionMode || activeEmployee?.permissionMode || 'guarded'
   selectionRef.current = { employeeId: activeEmployeeId, sessionKey: activeSessionKey }
 
   function employeeDisplayName(name?: string) {
@@ -453,13 +484,48 @@ export default function EmployeeWorkspace() {
 
   const {runs,admit,onEvent:observeRun,stop} = useConversationRuns(api,Boolean(runtime.ready),activeSessionKey,activeEmployeeId,refreshHistory)
   const currentRun = runs[activeSessionKey]
-  const sending = Boolean(outbound[draftKey] || currentRun)
+  async function deliverTurn(turn: PreparedEmployeeTurn, sessionKey: string): Promise<TurnReceipt> {
+    if (!api) throw new Error(t('employee.waitReady'))
+    const result = await api.runs.send({
+      sessionKey, agentId: turn.agentId, requestId: turn.id, waitForIdle: true, retryUncertain: turn.retryUncertain === true,
+      message: turn.message, model: turn.model, permissionMode: turn.permissionMode,
+      deepThinking: turn.deepThinking, usingAutomaticModel: turn.usingAutomaticModel,
+      attachments: turn.attachments, resourceChoices: turn.resourceChoices, locale: turn.locale,
+    })
+    if (result.admitted === false) return 'wait'
+    if (result.admitted === null || result.status === 'unknown') return 'unconfirmed'
+    admit(sessionKey, turn.agentId, result)
+    const settings = {model: turn.model, permissionMode: turn.permissionMode}
+    setSessions(rows => rows.map(row => row.key === sessionKey ? {...row, ...settings} : row))
+    setListedSession(row => row?.key === sessionKey ? {...row, ...settings} : row)
+    setDraftOptions(current => {
+      const draft = current[turn.scope]
+      if (!draft || draft !== turn.draftOptions) return current
+      const next = {...current}
+      delete next[turn.scope]
+      return next
+    })
+    setResourceDrafts(current => {
+      if (current[turn.scope] !== turn.resourceChoices) return current
+      const next = {...current}
+      delete next[turn.scope]
+      return next
+    })
+    await refreshHistory(sessionKey, turn.agentId)
+    return 'accepted'
+  }
+  const turnQueue = useEmployeeTurnQueue({ready: Boolean(api && runtime.ready), runs, deliver: deliverTurn,
+    errorText: userFacingError, sessionUnavailable: t('employee.waitReady')})
+  const confirmTurn = turnQueue.confirm
+  const conversationQueue = turnQueue.items.filter(row => row.scope === draftKey)
+  const pending = conversationQueue.find(row => row.state === 'sending')
+  const sending = Boolean(currentRun || pending)
+  const preparingNext = sending || conversationQueue.length > 0
   const opening = openingChats.has(activeEmployeeId)
   const recorded = histories[activeSessionKey] || emptyMessages
-  const pending = outbound[draftKey]
-  const messages = pending && recorded.filter(row => row.role === 'user' && row.text === pending.message.text).length <= pending.matchingMessages
-    ? [...recorded, pending.message] : recorded
-  const renderJobs = useDirectorRenders(api,activeSessionKey,activeEmployeeId,isDirector && pageActive && Boolean(runtime.ready),sending)
+  const messages = pending && recorded.filter(row => row.role === 'user' && row.text === pending.message).length <= pending.matchingMessages
+    ? [...recorded, {id:pending.id, role:'user' as const, text:pending.message}] : recorded
+  const renderJobs = useDirectorRenders(api,activeSessionKey,activeEmployeeId,isDirector && pageActive && Boolean(runtime.ready),sending,runs)
   const renderCount = renderJobs.length
   const latestRenderState = renderJobs[0]?.status
   const messageCount = messages.length
@@ -583,6 +649,10 @@ export default function EmployeeWorkspace() {
       const relevantRun = observeRun(event)
       const sessionKey = typeof event.payload.sessionKey === 'string' ? event.payload.sessionKey : ''
       const runId = typeof event.payload.runId === 'string' ? event.payload.runId : ''
+      if (sessionKey && runId && event.payload.runStatus) {
+        const owner = String(event.payload.agentId || /^agent:([a-z0-9_-]+):/i.exec(sessionKey)?.[1] || '')
+        confirmTurn(sessionKey, owner, runId)
+      }
       const finished = terminalRunStates.has(String(event.payload.runStatus))
       if (sessionKey && relevantRun && event.payload.runStatus === 'failed') {
         setChatErrors(current => ({...current,[sessionKey]:userFacingError(eventError(event.payload))}))
@@ -611,7 +681,7 @@ export default function EmployeeWorkspace() {
       window.clearInterval(poll)
       if (historyTimerRef.current) window.clearTimeout(historyTimerRef.current)
     }
-  }, [api, loadRoutines, loadWorkspace, refreshHistory, observeRun])
+  }, [api, loadRoutines, loadWorkspace, refreshHistory, observeRun, confirmTurn])
 
   useEffect(() => {
     if (activeSessionKey || !activeEmployeeId) return
@@ -653,7 +723,8 @@ export default function EmployeeWorkspace() {
           canConfigure:true, model:useDraftOptions ? preferredModel : employee.model,
           permissionMode:useDraftOptions ? permissionMode : employee.permissionMode}
         setSessions(current => current.some(item => item.key === key) ? current : [row,...current])
-        if (navigationRevision.current === navigation) {
+        if (navigationRevision.current === navigation &&
+            (!useDraftOptions || (selectionRef.current.employeeId === employee.id && !selectionRef.current.sessionKey))) {
           setActiveEmployeeId(employee.id)
           setListedSession(row)
           setActiveSessionKey(key)
@@ -677,41 +748,17 @@ export default function EmployeeWorkspace() {
   function sendMessage(draft: string) {
     const message = draft.trim()
     if (!api || !activeEmployee || activeEmployee.id !== activeEmployeeId || !canConfigure || !message ||
-        sending || dispatching.current.has(draftKey) || openingRef.current.has(activeEmployeeId) || configuringRef.current) return false
-    dispatching.current.add(draftKey)
-    const pending: DraftSend = {
-      message:{id:'local-' + crypto.randomUUID(),role:'user',text:message},
-      matchingMessages:recorded.filter(item => item.role === 'user' && item.text === message).length,
-    }
-    setOutbound(current => ({...current,[draftKey]:pending}))
-    setChatErrors(current => ({...current,[draftKey]:'',[activeSessionKey]:''}))
+        !runtime.ready || configuringRef.current || (openingRef.current.has(activeEmployeeId) && !preparingNext)) return false
+    turnQueue.enqueue({
+      id: crypto.randomUUID(), scope: draftKey, sessionKey: activeSessionKey, agentId: activeEmployee.id,
+      message, preview: input.trim() || attachments.map(asset => asset.name).join(' · '),
+      model: preferredModel, permissionMode, deepThinking: useReasoning, usingAutomaticModel,
+      attachments: attachments.map(asset => asset.url), resourceChoices: resourceChanges, locale, draftOptions: selectedOptions,
+      matchingMessages: recorded.filter(item => item.role === 'user' && item.text === message).length,
+      createSession: activeSessionKey ? undefined : createSession,
+    })
+    setChatErrors(current => ({...current, [draftKey]: '', [activeSessionKey]: ''}))
     setInput('')
-    void (async () => {
-      let sessionKey = activeSessionKey
-      let admitted = false
-      try {
-        if (!sessionKey) sessionKey = await createSession() || ''
-        if (!sessionKey) throw new Error(t('employee.waitReady'))
-        const result = await api.runs.send({sessionKey,agentId:activeEmployee.id,message,deepThinking:useReasoning,usingAutomaticModel,
-          attachments:attachments.map(asset => asset.url)})
-        admitted = true
-        admit(sessionKey,activeEmployee.id,result)
-        await refreshHistory(sessionKey,activeEmployee.id)
-      } catch (reason) {
-        if (!admitted) {
-          setInput(current => current || input)
-          setAttachments(current => [...current, ...attachments.filter(asset => !current.some(item => item.url === asset.url))])
-        }
-        setChatErrors(current => ({...current,[sessionKey || draftKey]:userFacingError(reason)}))
-      } finally {
-        dispatching.current.delete(draftKey)
-        setOutbound(current => {
-          const next = {...current}
-          delete next[draftKey]
-          return next
-        })
-      }
-    })()
     return true
   }
 
@@ -821,9 +868,9 @@ export default function EmployeeWorkspace() {
   }
 
   async function configureConversation(change: { model?: string; permissionMode?: AccessMode }) {
-    if (!api || !activeEmployee || !canConfigure || configuringRef.current || openingRef.current.has(activeEmployeeId) || sending) return
-    if (!activeSessionKey) {
-      setDraftOptions(current => ({...current,[activeEmployee.id]:{...current[activeEmployee.id],...change}}))
+    if (!api || !activeEmployee || !canConfigure || configuringRef.current) return
+    if (!activeSessionKey || preparingNext || selectedOptions) {
+      setDraftOptions(current => ({...current,[draftKey]:{...current[draftKey],...change}}))
       return
     }
     configuringRef.current = true
@@ -1009,8 +1056,8 @@ export default function EmployeeWorkspace() {
                     <div key={message.id} className={`flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                       {message.role === 'assistant' && activeEmployee && <button type="button" onClick={() => setAvatarId(activeEmployee.id)} className="mr-2 inline-flex h-7 shrink-0 rounded-lg hover:ring-2 hover:ring-ring" aria-label={t('employee.avatarFor',{name:activeEmployee.name})}>
                         <RobotAvatar identity={activeEmployee.id} primary={activeEmployee.primary} avatar={activeEmployee.avatar} className="h-7 w-7 rounded-lg"/></button>}
-                      <div className={`min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-[15px] leading-7 ${message.role === 'user' ? 'max-w-[86%] rounded-2xl bg-muted px-4 py-2' : 'w-full'}`}>
-                        <EmployeeMediaMessage text={message.text}/>
+                      <div className={`min-w-0 [overflow-wrap:anywhere] text-[15px] leading-7 ${message.role === 'user' ? 'max-w-[86%] whitespace-pre-wrap rounded-2xl bg-muted px-4 py-2' : 'w-full'}`}>
+                        {message.role === 'assistant' ? <EmployeeMarkdownMessage text={message.text}/> : <EmployeeMediaMessage text={message.text}/>}
                       </div>
                     </div>
                   ))}
@@ -1037,14 +1084,39 @@ export default function EmployeeWorkspace() {
               </div>
             )}
 
+            {conversationQueue.some(row => row.state !== 'sending') && (
+              <section aria-label={t('composer.outbox')} className="mx-auto w-full max-w-3xl px-4">
+                <div className="max-h-32 overflow-y-auto rounded-xl border border-border bg-card px-3 py-1.5">
+                  <h3 className="mb-1 text-[11px] font-medium text-muted-foreground">{t('composer.outbox')}</h3>
+                  <ul>{conversationQueue.filter(row => row.state !== 'sending').map(row => (
+                    <li key={row.id} className="flex items-center gap-2 py-1 text-xs">
+                      <span className="min-w-0 flex-1 truncate" title={row.preview}>{row.preview}</span>
+                      {(row.state === 'failed' || row.state === 'unconfirmed') && <>
+                        <span role="alert" className="max-w-[45%] text-danger-ink">{row.state === 'unconfirmed' ? t('composer.unconfirmed') : row.error}</span>
+                        <button type="button" onClick={() => turnQueue.retry(row.id)} className="text-accent-ink">{t('composer.retry')}</button>
+                      </>}
+                      <button type="button" aria-label={t('composer.removeQueued')} title={t('composer.removeQueued')}
+                        className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground" onClick={() => turnQueue.remove(row.id)}>
+                        <X size={14}/>
+                      </button>
+                    </li>
+                  ))}</ul>
+                </div>
+              </section>
+            )}
             <EmployeeComposer key={draftKey}
               assets={attachments} onAssetsChange={setAttachments}
               value={input} onChange={setInput} onTranscribed={text => setInput(current => current ? current + ' ' + text : text)}
               director={isDirector} agentId={activeEmployeeId} sessionKey={activeSessionKey} createSession={createSession}
               onSend={sendMessage} onStop={canConfigure && currentRun?.runId ? () => void stopCurrent() : undefined}
               disabled={readOnlyHistory || !runtime.ready || !activeEmployeeId || !!openingEmployeeId}
-              settingsDisabled={!canConfigure || configuring || opening || sending || !activeEmployee}
-              sending={sending} readOnly={readOnlyHistory} access={permissionMode}
+              settingsDisabled={!canConfigure || configuring || (opening && !preparingNext) || !activeEmployee}
+              resourceChanges={resourceChanges}
+              onResourceChange={(kind, name, selected) => setResourceDrafts(current => {
+                const draft = current[draftKey] || {}
+                return {...current, [draftKey]: {...draft, [kind]: {...draft[kind], [name]: selected}}}
+              })}
+              sending={preparingNext} readOnly={readOnlyHistory} access={permissionMode}
               onAccessChange={permissionMode => void configureConversation({permissionMode})}
               model={model} modelCatalog={modelCatalog}
               onModelChange={model => void configureConversation({model})}

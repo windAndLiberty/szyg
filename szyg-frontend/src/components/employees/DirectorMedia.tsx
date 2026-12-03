@@ -6,8 +6,11 @@ import { useI18n } from '@/lib/i18n'
 export type EmployeeAsset = { url: string; name: string; kind: 'video' | 'image' | 'audio' }
 const maxAttachments = 8
 const managedFile = /^\/api\/media\/files\/(video|audio|image)\/([^/\\?#<>\x00-\x1f]+)$/
+const bareMediaPath = String.raw`(?<![\w/:.])/api/media/files/(?:video|audio|image)/[^\s/\\?#<>"'()[\]，。；、]+?\.(?:mp4|mov|webm|mkv|m4v|avi|png|jpe?g|gif|webp|bmp|wav|mp3|m4a|aac|ogg|opus|flac)(?=$|[^\w%-])`
+export const bareMediaReference = new RegExp(bareMediaPath, 'giu')
+const mediaReferences = new RegExp(String.raw`!?\[([^\]\n]{1,255})\]\((/api/media/files/(?:video|audio|image)/[^/\\?#<>\n)]+)\)|(${bareMediaPath})`, 'giu')
 
-function localAsset(url: string) {
+export function localAsset(url: string) {
   const match = url.match(managedFile)
   if (!match) return null
   try {
@@ -71,9 +74,8 @@ export function useEmployeeMedia(enabled: boolean, assets: EmployeeAsset[], setA
 export function EmployeeMediaMessage({ text }: { text: string }) {
   const pieces: ReactNode[] = []
   const outputs = new Map<string, EmployeeAsset>()
-  const references = /!?\[([^\]\n]{1,255})\]\((\/api\/media\/files\/(?:video|audio|image)\/[^/\\?#<>\n)]+)\)|(?<![\w/:.])(\/api\/media\/files\/(?:video|audio|image)\/[^\s/\\?#<>"'()[\]，。；、]+?\.(?:mp4|mov|webm|mkv|m4v|avi|png|jpe?g|gif|webp|bmp|wav|mp3|m4a|aac|ogg|flac))(?=$|[^\w%-])/giu
   let offset = 0
-  for (const match of text.matchAll(references)) {
+  for (const match of text.matchAll(mediaReferences)) {
     const asset = localAsset(match[2] || match[3])
     if (!asset) continue
     const label = match[1] || asset.name

@@ -26,6 +26,17 @@ def _db():
     return db
 
 
+def bind_video_request(key: str, fingerprint: str) -> None:
+    """Keep a paid batch's size and inputs immutable across retries and restarts."""
+    with closing(_db()) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS video_requests
+                      (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)""")
+        db.execute("INSERT OR IGNORE INTO video_requests VALUES (?, ?)", (key, fingerprint))
+        previous = db.execute("SELECT fingerprint FROM video_requests WHERE request_id=?", (key,)).fetchone()
+        if previous["fingerprint"] != fingerprint:
+            raise HTTPException(409, "此请求编号已用于另一组视频参数，请核对原任务")
+
+
 def _recover(db):
     for row in db.execute("SELECT DISTINCT pid,started FROM director_jobs WHERE status IN ('queued','running')"):
         try:
